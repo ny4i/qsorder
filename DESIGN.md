@@ -37,6 +37,12 @@ opt-in uploader to qsorder.hamradiomap.com.
   attempt, so the QSO starts there. What lies between the first lookup and that start goes to
   `ATTEMPTS_<year>/`, without the QSO's ID, in case it belonged to the QSO after all. Attempts with
   no QSO after them are not saved.
+- `src/cw.rs` reads the CW of a written QSO recording, and `Engine::shorten` saves it once more without
+  the dead air, in `SHORT_<year>/` under the same name, so nothing has to remember which belongs to which.
+  It runs on the clip's own thread, after the full recording is saved and announced; a panic there only
+  costs the short version. The decoder is ggmorse's, rewritten in Rust rather than linked: the C++ can
+  read past its buffers, which would take the recorder down. It read the same 232 words in seven real
+  recordings. The sent exchange in the packet is not relied on: TR4W has sent the received one there.
 - The capture callback copies samples into one fixed ring of `max(pre, lookback) + post + 10 s`, indexed by an
   **absolute frame counter**. With each block it also stores a `(UTC wall clock, frame)` anchor.
 - QSO with timestamp `ts` (N1MM's clock, the same PC clock as ours) maps to
@@ -111,7 +117,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   names included). Hotkey/Snap clips and continuous files never reach it. A clip that peaks below
   -60 dBFS is silent: it is not queued, and `scans` remembers it as `content: silent`, so it does not
   come back as an older recording. `upload::names::upload_check` is a second
-  filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/` or `ATTEMPTS_<year>/`,
+  filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`, `ATTEMPTS_<year>/` or `SHORT_<year>/`,
   and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded). The
   band may have a decimal comma (`3,5MHz`: N1MM on a PC with such settings), and the contest may have
   spaces and apostrophes (`CQ WPX Contest`). Both are sent unchanged because the server finds existing

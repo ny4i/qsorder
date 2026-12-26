@@ -42,6 +42,8 @@ pub struct Contact {
     pub run: Option<bool>,
     /// Frequency and exchange, for people to read: `14.25501 MHz, sent 59 FL, received 59 MI`.
     pub details: String,
+    /// The exchanges, sent and received, as the logger tells them.
+    pub exchanges: [String; 2],
 }
 
 /// A contact that was edited in the log.
@@ -141,6 +143,7 @@ fn contact(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Contact> {
             _ => None,
         },
         details: details(packet),
+        exchanges: [get("SentExchange"), get("exchange1")],
     })
 }
 
@@ -186,7 +189,11 @@ fn details(packet: roxmltree::Node) -> String {
     for (what, report, number, rest) in
         [("sent", "snt", "sntnr", "SentExchange"), ("received", "rcv", "rcvnr", "exchange1")]
     {
-        let text = exchange(get(report), serial(number), get(rest));
+        let rest = get(rest);
+        // TR4W counts its QSOs in `sntnr` in every contest: the number was sent only if the exchange
+        // says so. Without an exchange there is nothing else to go by.
+        let number = if what == "sent" && !rest.is_empty() { String::new() } else { serial(number) };
+        let text = exchange(get(report), number, rest);
         if !text.is_empty() {
             all.push(format!("{what} {text}"));
         }
@@ -273,7 +280,7 @@ mod tests {
         assert_eq!(c.details, "14.02547 MHz, sent 599 2, received 599 32");
         let tr4w = PACKET.replace("<exchange1>32<", "<exchange1>59 US-3310<").replace("<rcv>599<", "<rcv>59<");
         let tr4w =
-            tr4w.replace("<sntnr>2<", "<SentExchange>US-1</SentExchange><sntnr>0<").replace("<rcvnr>0<", "<rcvnr>-1<");
+            tr4w.replace("<sntnr>2<", "<SentExchange>US-1</SentExchange><sntnr>20<").replace("<rcvnr>0<", "<rcvnr>-1<");
         assert_eq!(parse(&tr4w, Utc::now()).unwrap().details, "14.02547 MHz, sent 599 US-1, received 59 US-3310");
         let relayed = parse(&PACKET.replace("<IsOriginal>True", "<IsOriginal>False"), Utc::now()).unwrap();
         assert!(!relayed.original);

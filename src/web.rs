@@ -5,7 +5,7 @@
 use crate::{
     audio::{self, Capture, Msg},
     config::{Config, Store},
-    engine::{Engine, Event, lock},
+    engine::{Engine, Event, Outcome, lock},
     http, live,
     ring::Frame,
     update::{self, Updates},
@@ -215,7 +215,15 @@ impl Gui {
                 let text = |name| param(name).map(|v| percent_decode_str(v).decode_utf8_lossy());
                 let time = text("time").and_then(|t| DateTime::from_timestamp(t.parse().ok()?, 0));
                 match self.engine.recording(&text("id").unwrap_or_default(), time, text("call").as_deref()) {
-                    Some(q) => json(&q),
+                    Some(q) => {
+                        let mut answer = json!(q);
+                        if let Outcome::Saved { file, .. } = &q.outcome
+                            && let Some(short) = self.engine.short_version(file).filter(|p| p.is_file())
+                        {
+                            answer["short"] = json!(short);
+                        }
+                        json(&answer)
+                    }
                     None => json(&json!({ "state": "unknown" })),
                 }
             }

@@ -13,6 +13,8 @@ pub enum Skip {
     Continuous,
     /// Earlier attempts to work a station (`ATTEMPTS_<year>/…`).
     Attempts,
+    /// A copy without the dead air (`SHORT_<year>/…`): the full recording may be uploaded.
+    Short,
     /// The site accepts only letters, digits, `.`, `_` and `-`, a decimal comma in the band, and
     /// spaces and apostrophes in the contest (N1MM contest names may have more).
     BadChars,
@@ -27,6 +29,7 @@ impl fmt::Display for Skip {
             Skip::Hotkey => "hotkey and Snap clips are never uploaded",
             Skip::Continuous => "continuous recordings are never uploaded",
             Skip::Attempts => "earlier attempts are never uploaded",
+            Skip::Short => "short versions are never uploaded",
             Skip::BadChars => "name has characters the site doesn't accept",
             Skip::BadAudio => "empty or not a real MP3/WAV file",
         })
@@ -50,6 +53,9 @@ pub fn upload_check(path: &Path) -> Result<(), Skip> {
     let in_audio_dir = is_in("audio_");
     if is_in("attempts_") {
         return Err(Skip::Attempts);
+    }
+    if is_in("short_") {
+        return Err(Skip::Short);
     }
     let name = raw.to_lowercase();
     if name.starts_with("contest_audio_") {
@@ -232,6 +238,7 @@ mod tests {
             ("CONTEST_AUDIO_20261215_100000Z.mp3", Err(Skip::Continuous)),
             ("AUDIO_2026/UT0UM_de_K3IT_AUDIO_CW_20261215_101010Z_14MHz.mp3", Err(Skip::Continuous)),
             ("ATTEMPTS_2026/UT0UM_de_K3IT_ATTEMPTS_CW_20261215_101010Z_14MHz.mp3", Err(Skip::Attempts)),
+            ("SHORT_2026/UT0UM_de_K3IT_X_CW_20261215_101010Z_14MHz.mp3", Err(Skip::Short)),
             ("My Contest_2026/UT0UM_de_K3IT_My Contest_CW_20261215_101010Z_14MHz.mp3", Ok(())),
             ("X_2017/D1WA_de_R9CD_Kubok ''Ataman''_CW_20170317_193559Z_3.516848MHz.mp3", Ok(())),
             ("X_2026/UT0UM_de_K3IT-P_My_Own Contest_X_SSB_20261215_101010Z_3,5MHz_2.mp3", Ok(())),

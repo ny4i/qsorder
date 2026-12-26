@@ -29,6 +29,8 @@ pub struct Config {
     /// If the logger looked the call up at most this many seconds before the QSO, the recording starts
     /// there. 0 turns it off.
     pub lookback: u32,
+    /// Also save CW QSOs without the dead air.
+    pub short_cw: bool,
     /// Input device: index, name or part of the name. `None` is the system default.
     pub device: Option<String>,
     pub so2r: bool,
@@ -98,6 +100,7 @@ impl Default for Config {
             pre: 25,
             post: 20,
             lookback: 300,
+            short_cw: true,
             device: None,
             so2r: false,
             continuous: false,

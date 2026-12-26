@@ -28,6 +28,9 @@ struct Args {
     /// before the QSO; 0 turns it off [default: 300].
     #[arg(long, value_name = "SECONDS")]
     lookback: Option<u32>,
+    /// Do not also save CW QSOs without the dead air.
+    #[arg(long)]
+    no_short_cw: bool,
     /// Deprecated 2.x option: total clip length (sets --pre to this minus --delay).
     #[arg(short = 'l', long, hide = true)]
     buffer_length: Option<u32>,
@@ -103,6 +106,7 @@ impl Args {
             ("post", self.delay.map(Value::from)),
             ("pre", self.pre.map(Value::from)),
             ("lookback", self.lookback.map(Value::from)),
+            ("short_cw", self.no_short_cw.then_some(Value::Bool(false))),
             ("device", self.device.clone().map(Value::from)),
             ("hot_key", self.hot_key.map(|c| c.to_string().into())),
             ("continuous", flag(self.continuous)),

@@ -853,6 +853,7 @@ const GROUPS = {
     num('pre', 'Before the QSO log entry', 'seconds', '', 600),
     num('post', 'After the QSO log entry', 'seconds', 'Audio is saved after this delay.', 600),
     num('lookback', 'Start at the call lookup', 'seconds', 'If the logger looked the call up at most this long before the QSO, the recording starts there. 0 turns it off.', 600),
+    { name: 'short_cw', label: 'Short CW version', type: 'checkbox', hint: 'Also save CW QSOs without the dead air.' },
     { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
   ],
   'Audio': [

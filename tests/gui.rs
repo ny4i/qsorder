@@ -147,6 +147,12 @@ fn a_logger_can_ask_for_the_recording_of_a_qso() {
     let a = ask("a2&time=1765793410&call=W1AW%2F9");
     assert_eq!((&a["state"], &a["call"], a.get("silent")), (&json!("saved"), &json!("W1AW-9"), None), "{a}");
     assert!(a["file"].as_str().unwrap().ends_with("W1AW-9_de_K3IT_POTA_USB_20251215_101010Z_14MHz.mp3"));
+    assert_eq!(a.get("short"), None, "{a}");
+    let short = s.dir.join("rec").join("SHORT_2025").join("W1AW-9_de_K3IT_POTA_USB_20251215_101010Z_14MHz.mp3");
+    std::fs::create_dir_all(short.parent().unwrap()).unwrap();
+    std::fs::write(&short, "ID3").unwrap();
+    let b = ask("a2&time=1765793410&call=W1AW%2F9");
+    assert_eq!((&b["file"], &b["short"]), (&a["file"], &json!(short)), "{b}");
     assert_eq!(ask("a2&time=x&call=W1AW%2F9"), json!({ "state": "unknown" }));
     // Files and folders are not for other computers.
     let r = s.agent.get(format!("{}/api/qso?id=a1&key=remotekey123", s.url)).header("X-Forwarded-For", "192.0.2.7");

@@ -3,7 +3,7 @@
 use crate::{
     clock::Clocks,
     config::Config,
-    console, crash,
+    console, crash, cw,
     encode::{self, Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
     logger::{self, Heard},
     n1mm::{self, Contact, Correction, Dedup, Packet},
@@ -76,6 +76,8 @@ const MAX_LOOKUPS: usize = 1000;
 const LOOKUP_LEAD: i64 = 3;
 /// Instead of the contest in the names of recordings of earlier attempts to work a station.
 const ATTEMPTS: &str = "ATTEMPTS";
+/// Folder (with the year) of the copies without the dead air. They have the names of the full ones.
+const SHORT: &str = "SHORT";
 /// The rows of one contact are logged within this many seconds.
 const ROWS_APART: i64 = 5;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
@@ -492,7 +494,7 @@ impl Engine {
     /// QSO clips still in the event list: event id and file.
     pub fn qso_clips(&self) -> Vec<(u64, PathBuf)> {
         let events = lock(&self.events);
-        let qso = |c: &&Clip| c.secs.is_some() && c.call != "HOTKEY" && c.contest != ATTEMPTS;
+        let qso = |c: &&Clip| c.secs.is_some() && c.call != "HOTKEY" && c.contest != ATTEMPTS && c.contest != SHORT;
         events.iter().filter_map(|e| e.clip.as_ref().filter(qso).map(|c| (e.id, c.path.clone()))).collect()
     }
 
@@ -652,7 +654,7 @@ impl Engine {
         let year = format!("_{}", time.year());
         let of_year = |p: &PathBuf| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
-            name.ends_with(&year) && !name.starts_with("AUDIO_") && !name.starts_with(ATTEMPTS)
+            name.ends_with(&year) && !["AUDIO", ATTEMPTS, SHORT].iter().any(|f| name == format!("{f}{year}"))
         };
         let mut files: Vec<PathBuf> = files_in(self.cfg().dir).filter(of_year).flat_map(files_in).collect();
         files.sort(); // the first of several with the same name, before "_2"
@@ -794,6 +796,7 @@ impl Engine {
                     );
                 }
                 self.done(&c, Outcome::Saved { file: path.clone(), silent: Some(silent) });
+                let full = path.clone();
                 let (call, band, mode, contest) = (c.call.clone(), c.band.clone(), c.mode.clone(), c.contest.clone());
                 let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
@@ -801,6 +804,13 @@ impl Engine {
                 self.log(level, text, Some(clip));
                 if let (Some(f), Some(path)) = (hook, &file) {
                     f(ClipNews::Saved { path, silent });
+                }
+                if qso && cfg.short_cw && c.mode.to_ascii_uppercase().starts_with("CW") {
+                    let logged = (c.time - start).as_seconds_f32();
+                    // The recording is safe, whatever goes wrong here.
+                    if let Err(e) = crash::catch(|| self.shorten(&c, &full, &frames, rate, ch, logged)).flatten() {
+                        self.log(Level::Warn, format!("no short version of {shown}: {e:#}"), None);
+                    }
                 }
                 Some(c)
             }
@@ -810,6 +820,50 @@ impl Engine {
                 None
             }
         }
+    }
+
+    /// Where the copy of the recording `full` without the dead air is, if there is one.
+    pub fn short_version(&self, full: &Path) -> Option<PathBuf> {
+        let folder = full.parent()?.file_name()?.to_str()?;
+        Some(self.cfg().dir.join(format!("{SHORT}_{}", folder.rsplit('_').next()?)).join(full.file_name()?))
+    }
+
+    /// Saves the CW QSO `c`, which was logged `logged` seconds after the start of `frames`, once more
+    /// without the dead air. `full` is its recording.
+    fn shorten(
+        &self,
+        c: &Contact,
+        full: &Path,
+        frames: &[Frame],
+        rate: u32,
+        ch: Channels,
+        logged: f32,
+    ) -> anyhow::Result<()> {
+        let cfg = self.cfg();
+        let Some(path) = self.short_version(full).filter(|p| !p.exists()) else { return Ok(()) };
+        if lock(&self.clips).closed {
+            return Ok(()); // no time for that
+        }
+        let words = c.exchanges.iter().flat_map(|e| e.split_whitespace());
+        let qso = cw::Qso {
+            mycall: &c.mycall,
+            call: &c.call,
+            exchange: words.collect(),
+            run: c.run,
+            logged,
+            pre: cfg.pre as f32,
+        };
+        let Some(short) = cw::without_dead_air(frames, ch, rate, &qso) else { return Ok(()) };
+        let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        write_clip(&path, rate, cfg.rate, ch, &short, &tags_of(c, title))?;
+        let secs = |f: &[Frame]| f.len() as f32 / rate as f32;
+        let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path).display();
+        let text = format!("short version: {:.0}s of {:.0}s {shown}", secs(&short), secs(frames));
+        let (call, band, mode) = (c.call.clone(), c.band.clone(), c.mode.clone());
+        let db = peak_db(short.iter().flat_map(|f| ch.of(f)));
+        let clip = Clip { call, band, mode, contest: SHORT.into(), secs: Some(secs(&short)), peak_db: Some(db), path };
+        self.log(Level::Info, text, Some(clip));
+        Ok(())
     }
 
     /// Handles an edit in the log. A recording that is not written yet gets the right name from the
@@ -917,12 +971,27 @@ impl Engine {
             return;
         }
         let path = self.claim(to);
-        let renamed = encode::rename_clip(from, &path, &tags_of(c, title));
+        let renamed = encode::rename_clip(from, &path, &tags_of(c, title.clone()));
         lock(&self.writing).remove(&path);
         let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if let Err(e) = renamed {
             let text = format!("{what}, but {} could not be renamed to {}: {e:#}", name(from), name(&path));
             return self.log(Level::Warn, text, None);
+        }
+        if let (Some(old), Some(new)) = (self.short_version(from), self.short_version(&path))
+            && old.is_file()
+            && !new.exists()
+        {
+            match encode::rename_clip(&old, &new, &tags_of(c, title)) {
+                Ok(()) => {
+                    for clip in lock(&self.events).iter_mut().filter_map(|e| e.clip.as_mut()).filter(|c| c.path == old)
+                    {
+                        clip.path.clone_from(&new);
+                        clip.call.clone_from(&c.call);
+                    }
+                }
+                Err(e) => self.log(Level::Warn, format!("{what}, but not its short version: {e:#}"), None),
+            }
         }
         let mut corrected = None;
         for e in lock(&self.events).iter_mut() {
@@ -1549,6 +1618,57 @@ mod tests {
         assert_eq!(e.find("", first, Some("W1AW/4")), None, "nobody gets it for a QSO");
         let Some(Outcome::Saved { file, .. }) = e.logged("a1").map(|q| q.outcome) else { panic!("{:?}", texts(&e)) };
         assert_eq!(&file, qso);
+    }
+
+    #[test]
+    fn a_cw_qso_is_also_saved_without_the_dead_air() {
+        let tmp = Tmp::new("short");
+        let rate = 8000;
+        let quiet = |secs: usize| vec![[0i16; 2]; secs * rate as usize];
+        // A call, a long wait, and the QSO. It is logged as my part of the exchange begins.
+        let mut audio = quiet(4);
+        audio.extend(cw::send("K3IT", 25.0, rate));
+        audio.extend(quiet(28));
+        audio.extend(cw::send("K3IT K3IT 5NN 32 ", 25.0, rate));
+        let logged = audio.len();
+        audio.extend(cw::send("TU 5NN 5", 25.0, rate));
+        audio.extend(quiet(6));
+        let end = Utc::now();
+        let end = end - TimeDelta::nanoseconds(end.timestamp_subsec_nanos() as i64);
+        let post = 10;
+        audio.resize(logged + post * rate as usize, [0; 2]);
+        let time = end - TimeDelta::seconds(post as i64);
+        let cfg = Config { pre: 5, post: post as u32, dir: tmp.0.clone(), ..Config::default() };
+        let ring = Arc::new(Mutex::new(Ring::new(rate, 100)));
+        lock(&ring).push(audio.iter().copied(), end);
+        let e = Engine::new(cfg, ring);
+        let secs = logged as i64 / rate as i64;
+        for (call, id) in [("W1AW/9", "a1"), ("G4XYZ", "a2")] {
+            e.on_packet(lookup(call).as_bytes(), time - TimeDelta::seconds(secs - 4));
+            let p = with_id(packet(time, call), id);
+            // Only CW can be read.
+            e.on_packet(if id == "a2" { p.replace("<mode>CW<", "<mode>USB<") } else { p }.as_bytes(), end);
+        }
+        settle(&e);
+        let file = |id: &str| match e.logged(id).map(|q| q.outcome) {
+            Some(Outcome::Saved { file, .. }) => file,
+            _ => panic!("{:?}", texts(&e)),
+        };
+        let (full, phone) = (file("a1"), file("a2"));
+        let short = e.short_version(&full).unwrap();
+        assert!(full.is_file() && short.is_file(), "{:?}", texts(&e));
+        assert!(short.parent().unwrap().ends_with(format!("SHORT_{}", time.year())));
+        assert!(!e.short_version(&phone).unwrap().exists());
+        assert_eq!(e.qso_clips().len(), 2, "{:?}", texts(&e));
+        let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+        assert!(size(&short) * 4 < size(&full) * 3, "{:?}", texts(&e));
+        assert_eq!(e.find("a1", time, None), Some(full), "not the short one");
+        // It follows a correction.
+        e.on_packet(with_id(edit((time, "W1AX"), (time, "W1AX")), "a1").as_bytes(), end);
+        corrected(&e);
+        let moved = e.short_version(&file("a1")).unwrap();
+        assert!(moved != short && moved.is_file() && !short.exists(), "{:?}", texts(&e));
+        assert_eq!(encode::id_of(&moved).as_deref(), Some("a1"));
     }
 
     #[test]

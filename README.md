@@ -52,6 +52,7 @@ override them for that run.
 | `-b, --pre` | 25 | seconds before the QSO (replaces 2.x `-l`, which still works) |
 | `-d, --delay` | 20 | seconds after the QSO |
 | `--lookback` | 300 | start the recording [when the call was looked up](#long-pileups), if that was at most this many seconds before the QSO; `0` turns it off |
+| `--no-short-cw` | off | do not also save [CW QSOs without the dead air](#short-cw) |
 | `-i, --device` | system default | input index or part of its name |
 | `-q, --query-inputs` | — | list input devices and exit |
 | `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sampling-rate) |
@@ -100,6 +101,19 @@ ID. A time corrected in TR4W changes the recording only if the QSO was logged si
 Corrections count only if they come from the computer that sent the QSO, or from the one that qsorder
 runs on. If N1MM runs on another computer, recordings from before qsorder was started can be corrected once it
 has sent a new QSO.
+
+<a name="short-cw"></a>
+### CW QSOs without the dead air
+
+If you call a station for minutes, most of the recording is waiting. So qsorder reads the CW in it (with
+the decoder of [ggmorse](https://github.com/ggerganov/ggmorse)) and goes back from the time the QSO was
+logged: from the exchange over the calls just before it. That part, and the seconds around each time that
+your call was sent before, go into a second file with the same name in `SHORT_<year>/`. The full
+recording is always kept as it is.
+
+There is no short version if the exchange cannot be read, if there are less than 15 seconds to leave out,
+or for other modes. Weak signals may be misread: then an early call may be missing in it. It is never
+uploaded. Turn it off in Config or with `--no-short-cw`.
 
 ### MP3 tags
 
@@ -356,6 +370,8 @@ A logger on the same computer can ask, for example to play it. `id` is the `<ID>
 GET http://127.0.0.1:8873/api/qso?id=<ID>&time=1798303712&call=W1AW%2F9
 {"call":"W1AW","state":"saved","file":"C:\\...\\W1AW_de_K3IT_...mp3","silent":false}
 ```
+
+If there is a [short version](#short-cw), its path is in `short`. It is written a few seconds after `file`.
 
 `state` is `waiting` (for the seconds after the QSO), `saved`, `missing` (the file is gone), `failed` or
 `ignored` (both with a `reason`), or `unknown`. The `id` is enough for QSOs logged since qsorder started. With
