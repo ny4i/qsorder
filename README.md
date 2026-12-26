@@ -73,9 +73,8 @@ override them for that run.
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
-delay captures the tail end of a contact after it was entered into the log. The MP3 tags hold your
-callsign (artist), the contest (album) and, in the comment, the QSO: call, time, mode, frequency, the
-exchanges, whether you were running or in S&P, and the logger's ID of it, as far as the logger tells. Edits, deletions, call lookups, score reports and spots never trigger a recording by themselves. Pressing the hotkey
+delay captures the tail end of a contact after it was entered into the log. The MP3 tags tell about the
+QSO (see [below](#mp3-tags)). Edits, deletions, call lookups, score reports and spots never trigger a recording by themselves. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
 
@@ -99,6 +98,23 @@ ID. A time corrected in TR4W changes the recording only if the QSO was logged si
 Corrections count only if they come from the computer that sent the QSO, or from the one that qsorder
 runs on. If N1MM runs on another computer, recordings from before qsorder was started can be corrected once it
 has sent a new QSO.
+
+### MP3 tags
+
+As far as the logger tells:
+
+| field | | example |
+|---|---|---|
+| Title | `TIT2` | the file name |
+| Lead artist | `TPE1` | the station worked: `W8DF` |
+| Album artist | `TPE2` | your call: `NY4I` |
+| Album | `TALB` | the contest: `POTA` |
+| Genre | `TCON` | `CQ` or `S&P` |
+| Disc number | `TPOS` | the radio: `1` |
+| Composer | `TCOM` | the operator: `NY4I` |
+| Recording date | `TDRC` | when the QSO was logged, UTC: `2026-12-26T16:48:32` |
+| Grouping | `GRP1` | band and mode: `20m-USB` |
+| Comment | `COMM` | all of it to read, with frequency, exchanges and the logger's ID of the QSO |
 
 ### Sampling rate
 

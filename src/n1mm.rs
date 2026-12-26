@@ -22,12 +22,14 @@ pub fn is_old_default(dir: &Path) -> bool {
     recording_dir().is_some_and(|d| dir == d.with_file_name("Contest Recordings"))
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Contact {
     /// N1MM's own id of the contact; empty from loggers without one.
     pub id: String,
     pub call: String,
     pub mycall: String,
+    /// The operator's call; may be empty.
+    pub operator: String,
     pub mode: String,
     pub band: String,
     pub contest: String,
@@ -125,6 +127,7 @@ fn contact(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Contact> {
         id: get("ID"),
         call,
         mycall,
+        operator: get("operator"),
         mode,
         band,
         contest: get("contestname"),
@@ -139,6 +142,29 @@ fn contact(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Contact> {
         },
         details: details(packet),
     })
+}
+
+/// `20m` for `14`, as N1MM names bands (some systems write `3,5`).
+pub fn meters(band: &str) -> String {
+    let name = match band.replace(',', ".").as_str() {
+        "1.8" => "160m",
+        "3.5" => "80m",
+        "5" | "5.3" => "60m",
+        "7" => "40m",
+        "10" => "30m",
+        "14" => "20m",
+        "18" => "17m",
+        "21" => "15m",
+        "24" => "12m",
+        "28" => "10m",
+        "50" => "6m",
+        "70" => "4m",
+        "144" => "2m",
+        "222" => "1.25m",
+        "420" | "430" | "432" => "70cm",
+        other => return format!("{other}MHz"),
+    };
+    name.into()
 }
 
 fn details(packet: roxmltree::Node) -> String {
@@ -259,6 +285,11 @@ mod tests {
         assert_eq!(read(&lookup, Utc::now()), Some(Packet::Lookup("UT0UM".into())));
         let empty = lookup.replace("<call>UT0UM<", "<call><");
         assert_eq!(read(&empty, Utc::now()), Some(Packet::Other("lookupinfo".into())));
+    }
+
+    #[test]
+    fn names_bands() {
+        assert_eq!(["1.8", "3,5", "14", "1240"].map(meters), ["160m", "80m", "20m", "1240MHz"]);
     }
 
     #[test]

@@ -317,13 +317,33 @@ fn contest_dir(contest: &str, time: DateTime<Utc>) -> PathBuf {
     sanitize(&format!("{contest}_{}", time.year())).into()
 }
 
-/// The tags of a logged contact's recording: it is filed under the operator's call and the contest.
-fn tags_of<'a>(c: &'a Contact, title: &'a str, year: &'a str) -> Tags<'a> {
+/// The tags of a logged contact's recording.
+fn tags_of(c: &Contact, title: String) -> Tags {
     let mut about = format!("{} {} {}", c.call, c.time.format("%Y-%m-%d %H:%M:%S UTC"), c.mode);
     if !c.details.is_empty() {
         about += &format!(", {}", c.details);
     }
-    Tags { title, artist: &c.mycall, album: &c.contest, year, run: c.run, about, id: &c.id }
+    let genre = c.run.map(|run| if run { "CQ" } else { "S&P" }).unwrap_or_default();
+    if !genre.is_empty() {
+        about += &format!(", {genre}");
+    }
+    Tags {
+        title,
+        artist: c.call.clone(),
+        album_artist: c.mycall.clone(),
+        album: c.contest.clone(),
+        genre: genre.into(),
+        disc: if c.radio > 0 { c.radio.to_string() } else { String::new() },
+        composer: c.operator.clone(),
+        date: tag_time(c.time),
+        grouping: format!("{}-{}", n1mm::meters(&c.band), c.mode),
+        about,
+        id: c.id.clone(),
+    }
+}
+
+fn tag_time(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
 impl Engine {
@@ -669,9 +689,7 @@ impl Engine {
             radio: 0,
             time: now,
             original: true,
-            run: None,
-            id: String::new(),
-            details: String::new(),
+            ..Contact::default()
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
         self.clip(start, now, c, Channels::Stereo, false);
@@ -743,11 +761,11 @@ impl Engine {
         let res = if frames.is_empty() {
             Err(anyhow::anyhow!("no audio captured"))
         } else {
-            let year = end.year().to_string();
-            let mut tags = tags_of(&c, &title, &year);
-            if !qso {
-                (tags.artist, tags.album, tags.about) = (DEFAULT_ARTIST, "", String::new());
-            }
+            let tags = if qso {
+                tags_of(&c, title)
+            } else {
+                Tags { title, artist: DEFAULT_ARTIST.into(), date: tag_time(start), ..Tags::default() }
+            };
             write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
         };
         lock(&self.writing).remove(&path);
@@ -885,8 +903,7 @@ impl Engine {
             return;
         }
         let path = self.claim(to);
-        let year = c.time.year().to_string();
-        let renamed = encode::rename_clip(from, &path, &tags_of(c, &title, &year));
+        let renamed = encode::rename_clip(from, &path, &tags_of(c, title));
         lock(&self.writing).remove(&path);
         let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if let Err(e) = renamed {
@@ -1168,10 +1185,8 @@ impl Hourly {
             // Restarted within the same minute: don't overwrite the first file.
             path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M%S")));
         }
-        let year = now.year().to_string();
-        let title = "Qsorder Contest Recording";
-        let tags =
-            Tags { title, artist: DEFAULT_ARTIST, album: "", year: &year, run: None, about: String::new(), id: "" };
+        let title = "Qsorder Contest Recording".into();
+        let tags = Tags { title, artist: DEFAULT_ARTIST.into(), date: tag_time(now), ..Tags::default() };
         let mp3 = Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags)?;
         Ok(Self { mp3, path, hour: now.hour(), rate, since: Instant::now(), listed: false })
     }
@@ -1564,7 +1579,10 @@ mod tests {
             "W1AW/9 {} UTC CW, 14.02547 MHz, sent 599 2, received 599 32, S&P, Qsorder by K3IT, ID a1",
             now.format("%Y-%m-%d %H:%M:%S")
         );
-        assert!(data.windows(about.len()).any(|w| w == about.as_bytes()), "{about}");
+        let genre = "TPE1\0\0\0\x07\0\0\x03W1AW/9";
+        for text in [&about, genre, "OKOMDX_DX", "TPOS\0\0\0\x02\0\0\x031", "20m-CW", &tag_time(time(0))] {
+            assert!(data.windows(text.len()).any(|w| w == text.as_bytes()), "{text}");
+        }
         settle(&e);
     }
 

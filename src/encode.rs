@@ -2,7 +2,7 @@
 
 use crate::{files, ring::Frame};
 use anyhow::{Context, Result, anyhow};
-use mp3lame_encoder::{Bitrate, Builder, DualPcm, Encoder, FlushNoGap, Id3Tag, Mode, MonoPcm};
+use mp3lame_encoder::{Bitrate, Builder, DualPcm, Encoder, FlushNoGap, Mode, MonoPcm};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -29,18 +29,83 @@ impl Channels {
     }
 }
 
-/// ID3 fields written at the start of the file.
-pub struct Tags<'a> {
-    pub title: &'a str,
-    pub artist: &'a str,
-    pub album: &'a str,
-    pub year: &'a str,
-    /// Running or search and pounce, if known: goes into the comment.
-    pub run: Option<bool>,
+/// Fields of the ID3v2.4 tag at the start of a file. Those that are empty are left out.
+#[derive(Clone, Debug, Default)]
+pub struct Tags {
+    pub title: String,
+    /// The station worked.
+    pub artist: String,
+    /// My call.
+    pub album_artist: String,
+    /// The contest.
+    pub album: String,
+    /// `CQ` or `S&P`.
+    pub genre: String,
+    /// The radio's number.
+    pub disc: String,
+    /// The operator's call.
+    pub composer: String,
+    /// `2026-12-26T16:48:32`, which in a tag is UTC.
+    pub date: String,
+    /// Band and mode: `20m-USB`.
+    pub grouping: String,
     /// About the contact, for people to read: goes into the comment.
     pub about: String,
-    /// The logger's id of the contact, or empty: goes into the comment, where `id_of` finds it.
-    pub id: &'a str,
+    /// The logger's id of the contact: goes into the comment, where `id_of` finds it.
+    pub id: String,
+}
+
+impl Tags {
+    fn comment(&self) -> String {
+        let mut comment = if self.about.is_empty() { OURS.into() } else { format!("{}, {OURS}", clean(&self.about)) };
+        if !self.id.is_empty() && self.id.len() <= MAX_ID && self.id.chars().all(|c| c.is_ascii_graphic()) {
+            comment += &format!("{ID}{}", self.id);
+        }
+        comment
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut frames = vec![];
+        let mut add = |name: &[u8; 4], encoding: u8, text: String| {
+            frames.extend(name);
+            frames.extend(sync_safe(text.len() + 1));
+            frames.extend([0, 0, encoding]); // no flags
+            frames.extend(text.as_bytes());
+        };
+        for (name, text) in [
+            (b"TIT2", &self.title),
+            (b"TPE1", &self.artist),
+            (b"TPE2", &self.album_artist),
+            (b"TALB", &self.album),
+            (b"TCON", &self.genre),
+            (b"TPOS", &self.disc),
+            (b"TCOM", &self.composer),
+            (b"TDRC", &self.date),
+            (b"GRP1", &self.grouping),
+        ] {
+            if !text.is_empty() {
+                add(name, 3, clean(text)); // UTF-8
+            }
+        }
+        // Language, no description, and the text. It ends with a zero, where `id_of` stops. As ASCII:
+        // Windows does not show a comment in UTF-8.
+        let ascii = |c: char| if c.is_ascii() { c } else { '?' };
+        add(b"COMM", 0, format!("eng\0{}\0", self.comment().chars().map(ascii).collect::<String>()));
+        let mut tag = b"ID3\x04\0\0".to_vec();
+        tag.extend(sync_safe(frames.len()));
+        tag.extend(frames);
+        tag
+    }
+}
+
+/// Whoever sent the packet chose the text.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
+}
+
+/// A length in a tag: 7 bits in each byte. `tag_len` reads it.
+fn sync_safe(n: usize) -> [u8; 4] {
+    [21, 14, 7, 0].map(|shift| (n >> shift) as u8 & 0x7F)
 }
 
 /// Artist of recordings that are not of a logged contact.
@@ -50,9 +115,10 @@ pub const DEFAULT_ARTIST: &str = "QSO Audio";
 const OURS: &str = "Qsorder by K3IT";
 /// Follows it, before the id of the contact.
 const ID: &str = ", ID ";
-/// LAME takes 250 bytes of a comment. With these, the parts that we look for always fit.
-const MAX_ABOUT: usize = 130;
 const MAX_ID: usize = 64;
+const MAX_TEXT: usize = 500;
+/// Our tags are much shorter. Those of other files may hold pictures.
+const MAX_TAG: u64 = 65_536;
 
 pub struct Mp3 {
     enc: Encoder,
@@ -61,7 +127,7 @@ pub struct Mp3 {
     buf: Vec<u8>,
 }
 
-fn encoder(rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Encoder> {
+fn encoder(rate: u32, out_rate: u32, ch: Channels) -> Result<Encoder> {
     let err = |e| anyhow!("mp3 encoder: {e:?}");
     let mut b = Builder::new().ok_or_else(|| anyhow!("mp3 encoder unavailable"))?;
     b.set_sample_rate(rate).map_err(err)?;
@@ -70,40 +136,19 @@ fn encoder(rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Encode
     b.set_output_sample_rate(NonZeroU32::new(out_rate)).map_err(err)?;
     b.set_brate(Bitrate::Kbps32).map_err(err)?;
     b.set_to_write_vbr_tag(false).map_err(err)?; // CBR, playable even if never finished
-    // In the encoding of ID3v1 and of LAME's ID3v2 tags, one byte is one character.
-    let mut comment: String = tags.about.chars().filter(|c| (' '..='~').contains(c)).take(MAX_ABOUT).collect();
-    if !comment.is_empty() {
-        comment += ", ";
-    }
-    comment += match tags.run {
-        Some(true) => "Running, ",
-        Some(false) => "S&P, ",
-        None => "",
-    };
-    comment += OURS;
-    if !tags.id.is_empty() && tags.id.len() <= MAX_ID && tags.id.chars().all(|c| c.is_ascii_graphic()) {
-        comment += &format!("{ID}{}", tags.id);
-    }
-    b.set_id3_tag(Id3Tag {
-        title: tags.title.as_bytes(),
-        artist: tags.artist.as_bytes(),
-        album: tags.album.as_bytes(),
-        album_art: b"",
-        year: tags.year.as_bytes(),
-        comment: comment.as_bytes(),
-    })
-    .map_err(|e| anyhow!("id3: {e:?}"))?;
     b.build().map_err(err)
 }
 
 impl Mp3 {
     /// `rate` is the input rate; LAME resamples to `out_rate` (11025 Hz keeps 2.x file sizes).
     pub fn create(path: &Path, rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Self> {
-        let enc = encoder(rate, out_rate, ch, tags)?;
+        let enc = encoder(rate, out_rate, ch)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Ok(Self { enc, file: File::create(path)?, ch, buf: Vec::new() })
+        let mut file = File::create(path)?;
+        file.write_all(&tags.bytes())?;
+        Ok(Self { enc, file, ch, buf: Vec::new() })
     }
 
     pub fn write(&mut self, frames: &[Frame]) -> Result<()> {
@@ -159,7 +204,7 @@ fn tag_len(file: &[u8]) -> usize {
 /// The id of the contact in a recording of ours; `None` without one.
 pub fn id_of(path: &Path) -> Option<String> {
     let mut head = vec![];
-    File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    File::open(path).ok()?.take(MAX_TAG).read_to_end(&mut head).ok()?;
     let tag = &head[..tag_len(&head).min(head.len())];
     let mark = format!("{OURS}{ID}");
     let at = tag.windows(mark.len()).position(|w| w == mark.as_bytes())? + mark.len();
@@ -175,15 +220,7 @@ fn copy_with_tags(from: &Path, to: &Path, tags: &Tags) -> Result<bool> {
     if !old[..old.len() - audio.len()].windows(OURS.len()).any(|w| w == OURS.as_bytes()) {
         return Ok(false);
     }
-    // The encoder's output begins with the tags, whatever is encoded. (LAME complains about nothing.)
-    let mut new = vec![];
-    let mut enc = encoder(8000, 8000, Channels::Left, tags)?;
-    let silence = [0; 1152];
-    new.reserve(mp3lame_encoder::max_required_buffer_size(silence.len()));
-    enc.encode_to_vec(MonoPcm(&silence), &mut new).map_err(|e| anyhow!("mp3 encode: {e:?}"))?;
-    new.reserve(7200);
-    enc.flush_to_vec::<FlushNoGap>(&mut new).map_err(|e| anyhow!("mp3 flush: {e:?}"))?;
-    new.truncate(tag_len(&new));
+    let mut new = tags.bytes();
     new.extend(audio);
     let part = to.with_extension("mp3.part");
     let write = || {
@@ -234,21 +271,11 @@ mod tests {
     #[test]
     fn writes_valid_mp3() {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-{}", std::process::id()));
-        let cases = [
-            (Channels::Stereo, None, "Qsorder by K3IT"),
-            (Channels::Left, Some(true), "Running, Qsorder by K3IT"),
-            (Channels::Right, Some(false), "S&P, Qsorder by K3IT"),
-        ];
-        for (ch, run, comment) in cases {
+        for ch in [Channels::Stereo, Channels::Left, Channels::Right] {
             let path = dir.join(format!("{ch:?}.mp3"));
-            let tags =
-                Tags { title: "TEST", artist: "K3IT", album: "CQWWCW", year: "2026", run, about: "".into(), id: "" };
-            write_clip(&path, 48000, 11025, ch, &tone(48000), &tags).unwrap();
+            write_clip(&path, 48000, 11025, ch, &tone(48000), &Tags::default()).unwrap();
             let data = std::fs::read(&path).unwrap();
-            assert!(data.starts_with(b"ID3"), "{ch:?}: no ID3 tag");
-            let has = |s: &[u8]| data.windows(s.len()).any(|w| w == s);
-            assert!(has(b"K3IT") && has(b"CQWWCW"), "{ch:?}: artist/album missing");
-            assert!(has(format!("\0{comment}").as_bytes()), "{ch:?}: comment");
+            assert!(data.starts_with(b"ID3") && data[tag_len(&data)] == 0xFF, "{ch:?}: a tag, then a frame");
             // 1 s at 32 kbps is ~4 kB of audio frames on top of the tag.
             assert!(data.len() > 3000, "{ch:?}: only {} bytes", data.len());
         }
@@ -256,18 +283,54 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// The frames of a tag: name and text.
+    fn frames(file: &[u8]) -> Vec<(String, String)> {
+        let (mut rest, mut all) = (&file[10..tag_len(file)], vec![]);
+        while let [a, b, c, d, w, x, y, z, 0, 0, encoding, ..] = *rest {
+            assert_eq!(encoding, if rest.starts_with(b"COMM") { 0 } else { 3 });
+            let end = 10 + [w, x, y, z].into_iter().fold(0, |n, b| n << 7 | b as usize);
+            let text = String::from_utf8(rest[11..end].to_vec()).unwrap();
+            all.push((String::from_utf8(vec![a, b, c, d]).unwrap(), text));
+            rest = &rest[end..];
+        }
+        assert!(rest.is_empty());
+        all
+    }
+
+    #[test]
+    fn tags_hold_the_contact() {
+        let tags = Tags {
+            title: "W8DF_de_NY4I".into(),
+            artist: "W8DF".into(),
+            album: "Caf\u{e9}\n".into(),
+            genre: "S&P".into(),
+            date: "2026-12-26T16:48:32".into(),
+            about: "\u{e9}".repeat(1000),
+            id: "a1".into(),
+            ..Tags::default()
+        };
+        let comment = format!("eng\0{}, Qsorder by K3IT, ID a1\0", "?".repeat(MAX_TEXT));
+        let want = [
+            ("TIT2", "W8DF_de_NY4I"),
+            ("TPE1", "W8DF"),
+            ("TALB", "Caf\u{e9}"),
+            ("TCON", "S&P"),
+            ("TDRC", "2026-12-26T16:48:32"),
+            ("COMM", &comment),
+        ];
+        assert_eq!(frames(&tags.bytes()), want.map(|(n, t)| (n.to_owned(), t.to_owned())));
+        assert_eq!(Tags { id: "two words".into(), ..Tags::default() }.comment(), "Qsorder by K3IT");
+    }
+
     #[test]
     fn a_renamed_clip_keeps_its_audio_and_gets_new_tags() {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-rename-{}", std::process::id()));
         let (from, to) = (dir.join("a").join("W1AW.mp3"), dir.join("b").join("W1AX_de_K3IT.mp3"));
-        let tags = |title| Tags {
-            title,
-            artist: "K3IT",
-            album: "CQWWCW",
-            year: "2026",
-            run: Some(true),
-            about: "about ".repeat(100), // too long
-            id: "0123456789abcdef0123456789abcdef",
+        let tags = |title: &str| Tags {
+            title: title.into(),
+            album: "CQWWCW".into(),
+            id: "0123456789abcdef0123456789abcdef".into(),
+            ..Tags::default()
         };
         write_clip(&from, 8000, 11025, Channels::Stereo, &tone(8000), &tags("W1AW")).unwrap();
         let old = std::fs::read(&from).unwrap();
@@ -278,7 +341,7 @@ mod tests {
         assert!(!from.exists());
         let new = std::fs::read(&to).unwrap();
         let has = |s: &str| new.windows(s.len()).any(|w| w == s.as_bytes());
-        assert!(has("W1AX_de_K3IT") && has("CQWWCW") && has("Running, Qsorder by K3IT") && !has("W1AW"));
+        assert!(has("W1AX_de_K3IT") && has("CQWWCW") && has("Qsorder by K3IT") && !has("W1AW"));
         assert!(tag_len(&old) > 0 && new[tag_len(&new)..] == old[tag_len(&old)..], "the same audio");
         assert_eq!(new[tag_len(&new)], 0xFF, "a frame follows the tags");
         assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), date);
@@ -305,7 +368,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink("/dev/full", dir.join("a.mp3.part")).unwrap();
-        let tags = Tags { title: "", artist: "", album: "", year: "", run: None, about: "".into(), id: "" };
+        let tags = Tags::default();
         let write = || write_clip(&dir.join("a.mp3"), 8000, 11025, Channels::Stereo, &tone(8000), &tags);
         let e = format!("{:#}", write().unwrap_err());
         assert!(e.contains("No space left"), "{e}");

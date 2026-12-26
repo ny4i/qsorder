@@ -9,7 +9,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Language | Rust (stable) | small single exe, memory-safe audio path, good cross-platform crates |
 | Audio | `cpal` (WASAPI / ALSA / CoreAudio) | replaces PortAudio; UTF-8 device names |
 | Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR. A clip is written as `<name>.mp3.part` and gets its name when it is complete | no external lame.exe; keeps .mp3 output for N1MM playback; a full disk or a crash leaves no half recording |
-| Tags | title: the file name; artist: my call; album: contest; comment: call, time, mode, frequency and exchanges, "Running" or "S&P" if the logger sends `IsRunQSO`, "Qsorder by K3IT", and the logger's `ID` | recordings can be sorted in any player, and tell what they are; the `ID` finds one whatever its name is, without a list that could get lost or go wrong |
+| Tags | ID3v2.4, written by `src/encode.rs`: LAME's Rust binding offers only six fields. The station is the artist, the genre CQ or S&P, the disc the radio, the grouping band and mode; the README lists them. The logger's `ID` is in the comment | recordings can be sorted in any player, and tell what they are; the `ID` finds one whatever its name is, without a list that could get lost or go wrong |
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
 | N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits (`contactreplace`) only rename a recording, and a call lookup (`lookupinfo`) only makes the recording of the QSO that follows start earlier. Deletes, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
 | UDP port | `src/udp.rs`. Without a multicast group the port is claimed for qsorder alone (`SO_EXCLUSIVEADDRUSE` on Windows, where another program could otherwise share it). With one it is shared (`SO_REUSEADDR`), and the group is joined on every network of this computer (`if-addrs`) and on loopback, again every 30 s in case a network came later | of several programs that share a port, only one gets a packet sent to one address; in a group each gets a copy. The system's default network for multicast may be a VPN's or a virtual one |
@@ -89,7 +89,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   address that sent the first QSO of this one. The log tells about others, once a minute at most.
 - One thread does the renaming, in the order of the edits: a QSO may be corrected more than once, and
   a rescored log may send thousands. Exit waits for it.
-- A renamed MP3 also gets new tags, if it has ours. LAME makes the tag block, and the MP3 frames after
+- A renamed MP3 also gets new tags, if it has ours. The tag is made anew, and the MP3 frames after
   it are copied as they are. It goes through a `.part` file and keeps its modification time.
 - The page is told with an event of its own (`corrected`), and changes the recording in its list.
 
