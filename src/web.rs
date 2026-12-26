@@ -17,7 +17,8 @@ use axum::{
     http::{Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -210,10 +211,14 @@ impl Gui {
             }
             (false, "/api/config") => json(&self.config()),
             // For the logger: what became of a QSO's recording.
-            (false, "/api/qso") => match param("id").and_then(|id| self.engine.logged(id)) {
-                Some(q) => json(&q),
-                None => json(&json!({ "state": "unknown" })),
-            },
+            (false, "/api/qso") => {
+                let text = |name| param(name).map(|v| percent_decode_str(v).decode_utf8_lossy());
+                let time = text("time").and_then(|t| DateTime::from_timestamp(t.parse().ok()?, 0));
+                match self.engine.recording(&text("id").unwrap_or_default(), time, text("call").as_deref()) {
+                    Some(q) => json(&q),
+                    None => json(&json!({ "state": "unknown" })),
+                }
+            }
             (false, "/live") => self.live(),
             (true, "/api/config") => match self.update(req.body()) {
                 Ok(()) => json(&self.config()),

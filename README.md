@@ -74,8 +74,8 @@ override them for that run.
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
 delay captures the tail end of a contact after it was entered into the log. The MP3 tags hold your
-callsign (artist), the contest (album) and, if the logger tells, whether you were running or in S&P
-(comment). Edits, deletions, call lookups, score reports and spots never trigger a recording by themselves. Pressing the hotkey
+callsign (artist), the contest (album) and, in the comment, the QSO: call, time, mode, frequency, the
+exchanges, whether you were running or in S&P, and the logger's ID of it, as far as the logger tells. Edits, deletions, call lookups, score reports and spots never trigger a recording by themselves. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
 
@@ -93,8 +93,8 @@ uploaded: the site does not take them.
 recording gets the new name and tags as well, during the contest or later, so N1MM still finds it.
 The audio stays as it is. If the recording was uploaded, it goes to the site again under its new
 name, and then the copy with the old name is removed there. Deleting a QSO from the log does not delete
-its recording. TR4W's corrections name only the new call and time, so they work for QSOs logged since
-qsorder was started.
+its recording. TR4W's corrections name only the new call and time, so qsorder finds the recording by the QSO's
+ID. A time corrected in TR4W changes the recording only if the QSO was logged since qsorder was started.
 
 Corrections count only if they come from the computer that sent the QSO, or from the one that qsorder
 runs on. If N1MM runs on another computer, recordings from before qsorder was started can be corrected once it
@@ -329,17 +329,21 @@ ways once.
 With the logger on another computer, make sure that it sends the group's packets out on your local network: with a
 VPN or virtual machines installed, the system may pick another one. On the same computer it does not matter.
 
-### Was a QSO recorded?
+### Finding the recording of a QSO
 
-A logger on the same computer can ask, with the `<ID>` it sent for the QSO:
+A logger on the same computer can ask, for example to play it. `id` is the `<ID>` that it sent for the QSO,
+`time` when it was logged (Unix time, UTC) and `call` the station, percent-encoded:
 
 ```
-GET http://127.0.0.1:8873/api/qso?id=<ID>
+GET http://127.0.0.1:8873/api/qso?id=<ID>&time=1798303712&call=W1AW%2F9
 {"call":"W1AW","state":"saved","file":"C:\\...\\W1AW_de_K3IT_...mp3","silent":false}
 ```
 
 `state` is `waiting` (for the seconds after the QSO), `saved`, `missing` (the file is gone), `failed` or
-`ignored` (both with a `reason`), or `unknown` for a QSO that was not heard since qsorder started.
+`ignored` (both with a `reason`), or `unknown`. The `id` is enough for QSOs logged since qsorder started. With
+the `time`, those of earlier sessions are found in the output folder: by the ID in the recording, whatever
+its name says, or if it has none, by time and `call`. `silent` is only told about this session's. If no
+recording has that time, all of the year are looked through, which can take some seconds.
 
 ### Multi-station setups
 

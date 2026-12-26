@@ -3,7 +3,12 @@
 use crate::{files, ring::Frame};
 use anyhow::{Context, Result, anyhow};
 use mp3lame_encoder::{Bitrate, Builder, DualPcm, Encoder, FlushNoGap, Id3Tag, Mode, MonoPcm};
-use std::{fs::File, io::Write, num::NonZeroU32, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    num::NonZeroU32,
+    path::Path,
+};
 
 /// Which input channels go into the file. SO2R uses one channel per radio.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +37,10 @@ pub struct Tags<'a> {
     pub year: &'a str,
     /// Running or search and pounce, if known: goes into the comment.
     pub run: Option<bool>,
+    /// About the contact, for people to read: goes into the comment.
+    pub about: String,
+    /// The logger's id of the contact, or empty: goes into the comment, where `id_of` finds it.
+    pub id: &'a str,
 }
 
 /// Artist of recordings that are not of a logged contact.
@@ -39,6 +48,11 @@ pub const DEFAULT_ARTIST: &str = "QSO Audio";
 
 /// In the comment of each recording that we make.
 const OURS: &str = "Qsorder by K3IT";
+/// Follows it, before the id of the contact.
+const ID: &str = ", ID ";
+/// LAME takes 250 bytes of a comment. With these, the parts that we look for always fit.
+const MAX_ABOUT: usize = 130;
+const MAX_ID: usize = 64;
 
 pub struct Mp3 {
     enc: Encoder,
@@ -56,11 +70,20 @@ fn encoder(rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Encode
     b.set_output_sample_rate(NonZeroU32::new(out_rate)).map_err(err)?;
     b.set_brate(Bitrate::Kbps32).map_err(err)?;
     b.set_to_write_vbr_tag(false).map_err(err)?; // CBR, playable even if never finished
-    let comment = match tags.run {
-        Some(true) => format!("Running, {OURS}"),
-        Some(false) => format!("S&P, {OURS}"),
-        None => OURS.into(),
+    // In the encoding of ID3v1 and of LAME's ID3v2 tags, one byte is one character.
+    let mut comment: String = tags.about.chars().filter(|c| (' '..='~').contains(c)).take(MAX_ABOUT).collect();
+    if !comment.is_empty() {
+        comment += ", ";
+    }
+    comment += match tags.run {
+        Some(true) => "Running, ",
+        Some(false) => "S&P, ",
+        None => "",
     };
+    comment += OURS;
+    if !tags.id.is_empty() && tags.id.len() <= MAX_ID && tags.id.chars().all(|c| c.is_ascii_graphic()) {
+        comment += &format!("{ID}{}", tags.id);
+    }
     b.set_id3_tag(Id3Tag {
         title: tags.title.as_bytes(),
         artist: tags.artist.as_bytes(),
@@ -131,6 +154,17 @@ fn tag_len(file: &[u8]) -> usize {
         }
         _ => 0,
     }
+}
+
+/// The id of the contact in a recording of ours; `None` without one.
+pub fn id_of(path: &Path) -> Option<String> {
+    let mut head = vec![];
+    File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    let tag = &head[..tag_len(&head).min(head.len())];
+    let mark = format!("{OURS}{ID}");
+    let at = tag.windows(mark.len()).position(|w| w == mark.as_bytes())? + mark.len();
+    let id = tag[at..].iter().take_while(|b| b.is_ascii_graphic()).map(|b| *b as char).collect();
+    Some(id)
 }
 
 /// Copies a recording of ours to `to`, with other tags around the same audio. False: `from` was not
@@ -207,7 +241,8 @@ mod tests {
         ];
         for (ch, run, comment) in cases {
             let path = dir.join(format!("{ch:?}.mp3"));
-            let tags = Tags { title: "TEST", artist: "K3IT", album: "CQWWCW", year: "2026", run };
+            let tags =
+                Tags { title: "TEST", artist: "K3IT", album: "CQWWCW", year: "2026", run, about: "".into(), id: "" };
             write_clip(&path, 48000, 11025, ch, &tone(48000), &tags).unwrap();
             let data = std::fs::read(&path).unwrap();
             assert!(data.starts_with(b"ID3"), "{ch:?}: no ID3 tag");
@@ -225,7 +260,15 @@ mod tests {
     fn a_renamed_clip_keeps_its_audio_and_gets_new_tags() {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-rename-{}", std::process::id()));
         let (from, to) = (dir.join("a").join("W1AW.mp3"), dir.join("b").join("W1AX_de_K3IT.mp3"));
-        let tags = |title| Tags { title, artist: "K3IT", album: "CQWWCW", year: "2026", run: Some(true) };
+        let tags = |title| Tags {
+            title,
+            artist: "K3IT",
+            album: "CQWWCW",
+            year: "2026",
+            run: Some(true),
+            about: "about ".repeat(100), // too long
+            id: "0123456789abcdef0123456789abcdef",
+        };
         write_clip(&from, 8000, 11025, Channels::Stereo, &tone(8000), &tags("W1AW")).unwrap();
         let old = std::fs::read(&from).unwrap();
         let before = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -239,6 +282,7 @@ mod tests {
         assert!(tag_len(&old) > 0 && new[tag_len(&new)..] == old[tag_len(&old)..], "the same audio");
         assert_eq!(new[tag_len(&new)], 0xFF, "a frame follows the tags");
         assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), date);
+        assert_eq!(id_of(&to).as_deref(), Some("0123456789abcdef0123456789abcdef"));
 
         // Files that are not ours are not touched inside.
         for (n, data) in
@@ -248,6 +292,7 @@ mod tests {
             std::fs::write(&from, data).unwrap();
             rename_clip(&from, &to, &tags("X")).unwrap();
             assert_eq!((std::fs::read(&to).unwrap(), from.exists()), (data.to_vec(), false));
+            assert_eq!(id_of(&to), None);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6, "no other files are left");
         std::fs::remove_dir_all(dir).ok();
@@ -260,7 +305,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink("/dev/full", dir.join("a.mp3.part")).unwrap();
-        let tags = Tags { title: "", artist: "", album: "", year: "", run: None };
+        let tags = Tags { title: "", artist: "", album: "", year: "", run: None, about: "".into(), id: "" };
         let write = || write_clip(&dir.join("a.mp3"), 8000, 11025, Channels::Stereo, &tone(8000), &tags);
         let e = format!("{:#}", write().unwrap_err());
         assert!(e.contains("No space left"), "{e}");

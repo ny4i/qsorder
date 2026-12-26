@@ -121,7 +121,9 @@ pub enum Outcome {
     Waiting,
     Saved {
         file: PathBuf,
-        silent: bool,
+        /// Not known of recordings of earlier sessions.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        silent: Option<bool>,
     },
     /// It was saved, but the file is not there any more.
     Missing {
@@ -298,13 +300,28 @@ pub fn clip_path(c: &Contact) -> PathBuf {
     contest_dir(&c.contest, c.time).join(sanitize(&name))
 }
 
+/// Whether the recording `path` is of a QSO logged at `time`.
+fn is_from(path: &Path, time: DateTime<Utc>) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.contains(&format!("_{}Z_", time.format("%Y%m%d_%H%M%S"))) && name.ends_with(".mp3")
+}
+
+/// The files in `folder`; none if it cannot be read.
+fn files_in(folder: PathBuf) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path())
+}
+
 fn contest_dir(contest: &str, time: DateTime<Utc>) -> PathBuf {
     sanitize(&format!("{contest}_{}", time.year())).into()
 }
 
 /// The tags of a logged contact's recording: it is filed under the operator's call and the contest.
 fn tags_of<'a>(c: &'a Contact, title: &'a str, year: &'a str) -> Tags<'a> {
-    Tags { title, artist: &c.mycall, album: &c.contest, year, run: c.run }
+    let mut about = format!("{} {} {}", c.call, c.time.format("%Y-%m-%d %H:%M:%S UTC"), c.mode);
+    if !c.details.is_empty() {
+        about += &format!(", {}", c.details);
+    }
+    Tags { title, artist: &c.mycall, album: &c.contest, year, run: c.run, about, id: &c.id }
 }
 
 impl Engine {
@@ -565,8 +582,43 @@ impl Engine {
         }
     }
 
+    /// What became of the recording of a QSO, also of an earlier session. `time`, when it was logged,
+    /// and `call` help to find those.
+    pub fn recording(&self, id: &str, time: Option<DateTime<Utc>>, call: Option<&str>) -> Option<Logged> {
+        let known = self.logged(id);
+        if known.as_ref().is_some_and(|q| matches!(q.outcome, Outcome::Waiting | Outcome::Saved { .. })) {
+            return known;
+        }
+        let Some((file, time)) = time.and_then(|t| Some((self.find(id, t, call)?, t))) else { return known };
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let call = name.split("_de_").next().unwrap_or_default().to_owned();
+        Some(Logged { call, time, outcome: Outcome::Saved { file: file.clone(), silent: None } })
+    }
+
+    /// Looks for a recording in the output folder. The id in the file decides, whatever its name says.
+    fn find(&self, id: &str, time: DateTime<Utc>, call: Option<&str>) -> Option<PathBuf> {
+        let year = format!("_{}", time.year());
+        let of_year = |p: &PathBuf| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(&year) && !name.starts_with("AUDIO_")
+        };
+        let mut files: Vec<PathBuf> = files_in(self.cfg().dir).filter(of_year).flat_map(files_in).collect();
+        files.sort(); // the first of several with the same name, before "_2"
+        let has_id = |p: &&PathBuf| !id.is_empty() && encode::id_of(p).as_deref() == Some(id);
+        let (same, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is_from(p, time));
+        // Older recordings have no id.
+        let by_name = |p: &&PathBuf| {
+            let start = call.map(|c| sanitize(&format!("{c}_de_")));
+            start.is_some_and(|s| p.file_name().unwrap_or_default().to_string_lossy().starts_with(&s))
+                && encode::id_of(p).is_none()
+        };
+        let found = same.iter().find(has_id).or_else(|| same.iter().find(by_name));
+        // Its time was corrected while qsorder was not running.
+        found.or_else(|| others.iter().filter(|p| p.extension().is_some_and(|e| e == "mp3")).find(has_id)).cloned()
+    }
+
     /// The QSO with this id, if it was logged since qsorder started.
-    pub fn logged(&self, id: &str) -> Option<Logged> {
+    fn logged(&self, id: &str) -> Option<Logged> {
         let mut q = lock(&self.qsos).get(id)?.clone();
         if let Outcome::Saved { file, .. } = &q.outcome
             && !file.is_file()
@@ -601,6 +653,7 @@ impl Engine {
             original: true,
             run: None,
             id: String::new(),
+            details: String::new(),
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
         self.clip(start, now, c, Channels::Stereo, false);
@@ -675,7 +728,7 @@ impl Engine {
             let year = end.year().to_string();
             let mut tags = tags_of(&c, &title, &year);
             if !qso {
-                (tags.artist, tags.album) = (DEFAULT_ARTIST, "");
+                (tags.artist, tags.album, tags.about) = (DEFAULT_ARTIST, "", String::new());
             }
             write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
         };
@@ -690,7 +743,7 @@ impl Engine {
                         &format!("the recording of {} is silent, check the input device", c.call),
                     );
                 }
-                self.done(&c, Outcome::Saved { file: path.clone(), silent });
+                self.done(&c, Outcome::Saved { file: path.clone(), silent: Some(silent) });
                 let (call, band, mode, contest) = (c.call.clone(), c.band.clone(), c.mode.clone(), c.contest.clone());
                 let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
@@ -786,18 +839,21 @@ impl Engine {
             return; // something else was edited
         }
         let start = sanitize(&format!("{}_de_{}_", fix.old_call, c.mycall));
-        let time = format!("_{}Z_", fix.old_time.format("%Y%m%d_%H%M%S"));
         let is_it = |p: &PathBuf| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
-            name.starts_with(&start) && name.contains(&time) && name.ends_with(".mp3")
+            name.starts_with(&start) && is_from(p, fix.old_time)
         };
         // One of this session, or else in the contest's folder.
         let mut found: Vec<PathBuf> = self.qso_clips().into_iter().map(|(_, p)| p).filter(is_it).collect();
         found.retain(|p| p.is_file());
         if found.is_empty() {
             let folder = dir.join(contest_dir(&c.contest, fix.old_time));
-            let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
-            found = files.filter(is_it).collect();
+            let files: Vec<PathBuf> = files_in(folder).filter(|p| is_from(p, fix.old_time)).collect();
+            found = files.iter().filter(|p| is_it(p)).cloned().collect();
+            if found.is_empty() && !c.id.is_empty() {
+                // TR4W does not tell the old call.
+                found = files.into_iter().filter(|p| encode::id_of(p).as_ref() == Some(&c.id)).collect();
+            }
         }
         let what = format!("{} corrected in the log", fix.old_call);
         let from = match &found[..] {
@@ -1096,7 +1152,8 @@ impl Hourly {
         }
         let year = now.year().to_string();
         let title = "Qsorder Contest Recording";
-        let tags = Tags { title, artist: DEFAULT_ARTIST, album: "", year: &year, run: None };
+        let tags =
+            Tags { title, artist: DEFAULT_ARTIST, album: "", year: &year, run: None, about: String::new(), id: "" };
         let mp3 = Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags)?;
         Ok(Self { mp3, path, hour: now.hour(), rate, since: Instant::now(), listed: false })
     }
@@ -1424,7 +1481,7 @@ mod tests {
         assert!(matches!(outcome("a2"), Some(Outcome::Ignored { reason }) if reason.contains("check the PC clock")));
         assert!(outcome("a3").is_none() && outcome("").is_none());
         settle(&e);
-        let Some(Outcome::Saved { file, silent: false }) = outcome("a1") else { panic!("{:?}", outcome("a1")) };
+        let Some(Outcome::Saved { file, silent: Some(false) }) = outcome("a1") else { panic!("{:?}", outcome("a1")) };
         assert!(file.is_file());
 
         // As TR4W corrects a call: only the id tells which QSO it was. More than once, too.
@@ -1450,6 +1507,47 @@ mod tests {
         e.shutdown(true);
         log(now, "G4XYZ", "a4");
         assert_eq!(outcome("a4"), Some(Outcome::Failed { reason: "qsorder is shutting down".into() }));
+    }
+
+    #[test]
+    fn recordings_of_earlier_sessions_are_found() {
+        let tmp = Tmp::new("earlier");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let time = |ago: i64| DateTime::from_timestamp(now.timestamp() - ago, 0).unwrap();
+        e.on_packet(with_id(packet(now, "W1AW/9"), "a1").as_bytes(), now);
+        e.on_packet(with_id(packet(now, "G4XYZ"), "a2").as_bytes(), now);
+        e.on_packet(packet(now, "K1EL").as_bytes(), now); // from a logger without ids
+        settle(&e);
+
+        let e = quick_engine(&tmp, now);
+        let call = |id: &str, time: Option<DateTime<Utc>>, call: Option<&str>| {
+            let q = e.recording(id, time, call)?;
+            assert!(matches!(&q.outcome, Outcome::Saved { file, silent: None } if file.is_file()), "{q:?}");
+            Some(q.call)
+        };
+        assert_eq!(call("a1", Some(time(0)), Some("N0CALL")).as_deref(), Some("W1AW-9"), "the id decides");
+        assert_eq!(call("a2", Some(time(0)), None).as_deref(), Some("G4XYZ"));
+        assert_eq!(call("a2", Some(time(7)), None).as_deref(), Some("G4XYZ"), "the time was corrected");
+        assert_eq!(call("a3", Some(time(0)), Some("K1EL")).as_deref(), Some("K1EL"), "by its name");
+        assert_eq!(call("a3", Some(time(0)), Some("G4XYZ")), None, "that is another QSO's");
+        assert_eq!(call("a3", Some(time(7)), Some("K1EL")), None);
+        assert_eq!(call("a1", None, None), None);
+
+        // TR4W corrects a call of the session before.
+        e.on_packet(packet(now, "N1MM").as_bytes(), now); // from the computer that may do so
+        e.on_packet(with_id(edit((now, "G4XYA"), (now, "G4XYA")), "a2").as_bytes(), now);
+        corrected(&e);
+        assert_eq!(call("a2", Some(time(0)), None).as_deref(), Some("G4XYA"), "{:?}", texts(&e));
+
+        let file = e.find("a1", time(0), None).unwrap();
+        let data = std::fs::read(file).unwrap();
+        let about = format!(
+            "W1AW/9 {} UTC CW, 14.02547 MHz, sent 599 2, received 599 32, S&P, Qsorder by K3IT, ID a1",
+            now.format("%Y-%m-%d %H:%M:%S")
+        );
+        assert!(data.windows(about.len()).any(|w| w == about.as_bytes()), "{about}");
+        settle(&e);
     }
 
     #[test]

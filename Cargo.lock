@@ -1401,6 +1401,7 @@ dependencies = [
  "md-5",
  "mp3lame-encoder",
  "opusic-c",
+ "percent-encoding",
  "redb",
  "roxmltree",
  "serde",

@@ -38,6 +38,8 @@ pub struct Contact {
     pub original: bool,
     /// Logged while running (calling CQ), or in search and pounce; `None` if the logger does not say.
     pub run: Option<bool>,
+    /// Frequency and exchange, for people to read: `14.25501 MHz, sent 59 FL, received 59 MI`.
+    pub details: String,
 }
 
 /// A contact that was edited in the log.
@@ -135,7 +137,35 @@ fn contact(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Contact> {
             "0" | "false" => Some(false),
             _ => None,
         },
+        details: details(packet),
     })
+}
+
+fn details(packet: roxmltree::Node) -> String {
+    let get = |tag: &str| text(packet, tag);
+    // Serial numbers are 0 or less in contests without them.
+    let serial = |tag: &str| Some(get(tag)).filter(|n| n.parse::<u32>().is_ok_and(|n| n > 0)).unwrap_or_default();
+    // Some loggers repeat the report or the serial number in the exchange.
+    let exchange = |report: String, serial: String, rest: String| {
+        let new = |part: &String| !part.is_empty() && !rest.split_whitespace().any(|word| word == part);
+        let mut parts: Vec<String> = [report, serial].into_iter().filter(new).collect();
+        parts.extend(Some(rest.clone()).filter(|r| !r.is_empty()));
+        parts.join(" ")
+    };
+    let mut all = vec![];
+    // In units of 10 Hz.
+    if let Some(freq) = get("rxfreq").parse::<u32>().ok().filter(|f| *f > 0) {
+        all.push(format!("{}.{:05} MHz", freq / 100_000, freq % 100_000));
+    }
+    for (what, report, number, rest) in
+        [("sent", "snt", "sntnr", "SentExchange"), ("received", "rcv", "rcvnr", "exchange1")]
+    {
+        let text = exchange(get(report), serial(number), get(rest));
+        if !text.is_empty() {
+            all.push(format!("{what} {text}"));
+        }
+    }
+    all.join(", ")
 }
 
 /// Parses N1MM timestamps whatever the Windows locale: `2016-04-15 02:47:45`,
@@ -214,6 +244,11 @@ mod tests {
         assert_eq!(c.run, Some(false));
         let run = |v: &str| parse(&PACKET.replace("<IsRunQSO>0<", &format!("<IsRunQSO>{v}<")), Utc::now()).unwrap().run;
         assert_eq!((run("1"), run("True"), run("False"), run("")), (Some(true), Some(true), Some(false), None));
+        assert_eq!(c.details, "14.02547 MHz, sent 599 2, received 599 32");
+        let tr4w = PACKET.replace("<exchange1>32<", "<exchange1>59 US-3310<").replace("<rcv>599<", "<rcv>59<");
+        let tr4w =
+            tr4w.replace("<sntnr>2<", "<SentExchange>US-1</SentExchange><sntnr>0<").replace("<rcvnr>0<", "<rcvnr>-1<");
+        assert_eq!(parse(&tr4w, Utc::now()).unwrap().details, "14.02547 MHz, sent 599 US-1, received 59 US-3310");
         let relayed = parse(&PACKET.replace("<IsOriginal>True", "<IsOriginal>False"), Utc::now()).unwrap();
         assert!(!relayed.original);
     }
