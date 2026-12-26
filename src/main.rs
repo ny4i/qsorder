@@ -5,10 +5,11 @@ use qsorder::{
     config::{self, Store},
     console,
     engine::Level,
+    udp::Address,
     web::RESTARTED,
 };
 use serde_json::{Map, Value};
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, thread, time::Duration};
 
 /// Records N1MM Logger+ contest QSOs: keeps a rolling audio buffer and saves an MP3 around each
 /// logged contact.
@@ -23,6 +24,10 @@ struct Args {
     /// Seconds recorded before the QSO is logged [default: 25].
     #[arg(short = 'b', long)]
     pre: Option<u32>,
+    /// Start the recording when the logger looked the call up, if that was at most this many seconds
+    /// before the QSO; 0 turns it off [default: 300].
+    #[arg(long, value_name = "SECONDS")]
+    lookback: Option<u32>,
     /// Deprecated 2.x option: total clip length (sets --pre to this minus --delay).
     #[arg(short = 'l', long, hide = true)]
     buffer_length: Option<u32>,
@@ -41,6 +46,10 @@ struct Args {
     /// UDP port the logger broadcasts to [default: 12060].
     #[arg(short = 'P', long)]
     port: Option<u16>,
+    /// Multicast group the logger sends to, such as 239.255.12.60; other programs can then use the
+    /// port too [default: none].
+    #[arg(long, value_name = "ADDRESS")]
+    multicast_group: Option<Ipv4Addr>,
     /// Output directory [default: N1MM's QsoRecording folder, or Documents/qsorder].
     #[arg(short, long)]
     path: Option<PathBuf>,
@@ -93,10 +102,12 @@ impl Args {
         let all = [
             ("post", self.delay.map(Value::from)),
             ("pre", self.pre.map(Value::from)),
+            ("lookback", self.lookback.map(Value::from)),
             ("device", self.device.clone().map(Value::from)),
             ("hot_key", self.hot_key.map(|c| c.to_string().into())),
             ("continuous", flag(self.continuous)),
             ("port", self.port.map(Value::from)),
+            ("multicast_group", self.multicast_group.map(|g| g.to_string().into())),
             ("dir", self.path.as_ref().map(|p| p.to_string_lossy().into())),
             ("so2r", flag(self.so2r)),
             ("station", self.station_nr.map(Value::from)),
@@ -150,8 +161,8 @@ fn run(a: Args) -> Result<()> {
             Err(e) => notes.push(format!("first run: could not save settings: {e:#}")),
         }
     }
-    if !app::udp_port_free_after(c.port, restarted)
-        && let Some(port) = ask_new_port(c.port)
+    if !app::udp_port_free_after(c.udp(), restarted)
+        && let Some(port) = ask_new_port(c.udp())
     {
         store.overrides.insert("port".into(), port.into());
     }
@@ -189,12 +200,13 @@ fn run(a: Args) -> Result<()> {
 /// The UDP port is taken, most likely by another qsorder. Asks on the console whether to run
 /// on the next free port instead (for this run only) or to exit. Without a console to ask on,
 /// carries on: the GUI then shows the port error.
-fn ask_new_port(port: u16) -> Option<u16> {
+fn ask_new_port(at: Address) -> Option<u16> {
     use std::io::{BufRead, IsTerminal, Write};
+    let port = at.port;
     if !std::io::stdin().is_terminal() {
         return None;
     }
-    let Some(next) = app::next_free_udp(port) else {
+    let Some(next) = app::next_free_udp(at) else {
         eprintln!("UDP port {port} is already in use, and so are the next 20.");
         return None;
     };

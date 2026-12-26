@@ -1,13 +1,13 @@
 //! Settings: defaults, overlaid by the config file, overlaid by command-line flags.
 
-use crate::files;
+use crate::{files, udp::Address};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs::File,
     io::Write,
-    net::{TcpListener, UdpSocket},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -26,6 +26,9 @@ pub struct Config {
     pub pre: u32,
     /// Seconds of audio kept after the QSO timestamp (the delay before writing).
     pub post: u32,
+    /// If the logger looked the call up at most this many seconds before the QSO, the recording starts
+    /// there. 0 turns it off.
+    pub lookback: u32,
     /// Input device: index, name or part of the name. `None` is the system default.
     pub device: Option<String>,
     pub so2r: bool,
@@ -38,6 +41,8 @@ pub struct Config {
     pub rate: u32,
     /// UDP port the logger broadcasts to.
     pub port: u16,
+    /// Multicast group the logger sends to; `None` if it sends to this computer or to all of them.
+    pub multicast_group: Option<Ipv4Addr>,
     /// Ctrl+Alt+<key>. Read at startup only.
     pub hot_key: char,
     /// Read at startup only.
@@ -92,6 +97,7 @@ impl Default for Config {
         Self {
             pre: 25,
             post: 20,
+            lookback: 300,
             device: None,
             so2r: false,
             continuous: false,
@@ -100,6 +106,7 @@ impl Default for Config {
             dir: default_dir(),
             rate: 11025,
             port: 12060,
+            multicast_group: None,
             hot_key: 'O',
             gui_port: 8873,
             gui_lan: false,
@@ -116,17 +123,26 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Ring length: the whole clip plus slack for late timers.
+    /// Ring length: the longest clip plus slack for late timers.
     pub fn buffer_secs(&self) -> u32 {
-        self.pre + self.post + 10
+        self.pre.max(self.lookback) + self.post + 10
+    }
+
+    /// Where the logger's packets arrive.
+    pub fn udp(&self) -> Address {
+        Address { port: self.port, group: self.multicast_group }
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.pre <= MAX_ROLL && self.post <= MAX_ROLL, "recording times are limited to {MAX_ROLL} s");
+        ensure!(self.pre.max(self.post).max(self.lookback) <= MAX_ROLL, "recording times are limited to {MAX_ROLL} s");
         ensure!(self.pre + self.post > 0, "the clip length is zero");
         ensure!(RATES.contains(&self.rate), "MP3 sample rate must be one of {RATES:?}");
         ensure!(self.hot_key.is_ascii_alphanumeric(), "the hotkey must be a letter or digit");
         ensure!(self.port != 0 && self.gui_port != 0, "port 0 is not valid");
+        ensure!(
+            self.multicast_group.is_none_or(|g| g.is_multicast()),
+            "a multicast group is an address from 224.0.0.0 to 239.255.255.255"
+        );
         ensure!(!self.dir.as_os_str().is_empty(), "the output folder is empty");
         ensure!(self.upload_max_kbps != Some(0), "the upload speed cap must be above 0");
         // Uploaded clips are public, so turning uploads on goes through a confirmation.
@@ -216,7 +232,7 @@ impl Store {
         new.validate()?;
         std::fs::create_dir_all(&new.dir).with_context(|| format!("output folder {}", new.dir.display()))?;
         if new.port != old.port {
-            UdpSocket::bind(("0.0.0.0", new.port)).with_context(|| format!("UDP port {}", new.port))?;
+            new.udp().open().with_context(|| new.udp().to_string())?;
         }
         if new.gui_port != old.gui_port {
             TcpListener::bind(("127.0.0.1", new.gui_port)).with_context(|| format!("GUI port {}", new.gui_port))?;
@@ -372,6 +388,22 @@ mod tests {
         let c = s.update(&change).unwrap();
         assert_eq!((c.pre, c.post, c.device.as_deref()), (33, 5, Some("USB")));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_buffer_holds_the_longest_recording() {
+        assert_eq!(Config { pre: 25, post: 20, lookback: 300, ..Config::default() }.buffer_secs(), 330);
+        assert_eq!(Config { pre: 25, post: 20, lookback: 0, ..Config::default() }.buffer_secs(), 55);
+        assert!(Config { lookback: MAX_ROLL + 1, ..Config::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn only_multicast_addresses_are_groups() {
+        let with = |group: Value| Config::default().with(&map(json!({ "multicast_group": group })));
+        assert!(with(json!("239.255.12.60")).unwrap().validate().is_ok());
+        assert!(with(json!("192.168.1.255")).unwrap().validate().is_err());
+        assert!(with(json!("239.255.12")).is_err());
+        assert_eq!(with(Value::Null).unwrap().udp(), Address { port: 12060, group: None });
     }
 
     #[test]

@@ -209,6 +209,11 @@ impl Gui {
                 json(&json!({ "config": { "port": port }, "defaults": {}, "locked": [] }))
             }
             (false, "/api/config") => json(&self.config()),
+            // For the logger: what became of a QSO's recording.
+            (false, "/api/qso") => match param("id").and_then(|id| self.engine.logged(id)) {
+                Some(q) => json(&q),
+                None => json(&json!({ "state": "unknown" })),
+            },
             (false, "/live") => self.live(),
             (true, "/api/config") => match self.update(req.body()) {
                 Ok(()) => json(&self.config()),

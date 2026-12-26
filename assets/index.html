@@ -852,6 +852,7 @@ const GROUPS = {
   'Record': [
     num('pre', 'Before the QSO log entry', 'seconds', '', 600),
     num('post', 'After the QSO log entry', 'seconds', 'Audio is saved after this delay.', 600),
+    num('lookback', 'Start at the call lookup', 'seconds', 'If the logger looked the call up at most this long before the QSO, the recording starts there. 0 turns it off.', 600),
     { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
   ],
   'Audio': [
@@ -861,6 +862,7 @@ const GROUPS = {
   ],
   'Logger': [
     num('port', 'UDP port', '', 'Where N1MM broadcasts contacts.', 65535),
+    { name: 'multicast_group', label: 'Multicast group', type: 'text', optional: true, hint: 'Empty, or the group the logger sends to, such as 239.255.12.60. Other programs can then use the port too.' },
     { ...num('station', 'Limit to station', '', 'Station number; empty for all.'), optional: true },
     { ...num('radio', 'Limit to radio', '', 'Radio number; empty for all.'), optional: true },
   ],
@@ -922,7 +924,8 @@ function read(f) {
   if (f.type === 'checkbox') return f.input.checked;
   if (f.name === 'device') return f.input.value || null;
   if (f.name === 'rate') return Number(v);
-  if (f.type === 'number') return v === '' ? (f.optional ? null : NaN) : Number(v);
+  if (f.optional && v === '') return null;
+  if (f.type === 'number') return v === '' ? NaN : Number(v);
   return f.name === 'hot_key' ? v.toUpperCase() : v;
 }
 function fill(f, v) {

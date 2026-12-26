@@ -8,6 +8,7 @@ use crate::{
     logger::{self, Heard},
     n1mm::{self, Contact, Correction, Dedup, Packet},
     ring::{Frame, Ring, peak_db},
+    udp::Address,
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
@@ -69,6 +70,10 @@ pub struct Corrected {
 const MAX_EVENTS: usize = 500;
 /// Rescoring a contest may send an edit of each QSO.
 const MAX_CORRECTIONS: usize = 20_000;
+/// Calls that were looked up and not worked yet.
+const MAX_LOOKUPS: usize = 1000;
+/// A recording that starts at the lookup of the call starts this many seconds before it.
+const LOOKUP_LEAD: i64 = 3;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
 /// allows for small clock differences between networked PCs.
 const CLOCK_SLACK: i64 = 2;
@@ -89,6 +94,46 @@ pub enum ClipNews<'a> {
     Saved { path: &'a Path, silent: bool },
     /// Its QSO was corrected in the log, so it has another name now.
     Renamed { from: &'a Path, to: &'a Path },
+}
+
+/// A call that was looked up in the logger.
+struct Lookup {
+    call: String,
+    from: IpAddr,
+    at: DateTime<Utc>,
+}
+
+/// A QSO of this session that has an id, and what became of its recording.
+#[derive(Clone, Debug, Serialize)]
+pub struct Logged {
+    /// As it is in the log now.
+    pub call: String,
+    #[serde(skip)]
+    time: DateTime<Utc>,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Outcome {
+    /// For the end of its audio.
+    Waiting,
+    Saved {
+        file: PathBuf,
+        silent: bool,
+    },
+    /// It was saved, but the file is not there any more.
+    Missing {
+        file: PathBuf,
+    },
+    Failed {
+        reason: String,
+    },
+    /// Not to be recorded here.
+    Ignored {
+        reason: String,
+    },
 }
 
 /// What is done about QSO clips.
@@ -164,6 +209,10 @@ pub struct Engine {
     /// When the last QSO came that was recorded.
     last_qso: Mutex<Option<Instant>>,
     senders: Mutex<Senders>,
+    /// Oldest first.
+    lookups: Mutex<VecDeque<Lookup>>,
+    /// By the logger's id.
+    qsos: Mutex<HashMap<String, Logged>>,
     heard: Mutex<Heard>,
     clocks: Mutex<Clocks>,
 }
@@ -277,6 +326,8 @@ impl Engine {
             alerts: Mutex::default(),
             last_qso: Mutex::default(),
             senders: Mutex::default(),
+            lookups: Mutex::default(),
+            qsos: Mutex::default(),
             heard: Mutex::default(),
             clocks: Mutex::default(),
         })
@@ -425,6 +476,13 @@ impl Engine {
             Some(Packet::New(c)) if lock(&self.dedup).is_new(data) => self.on_contact(c, sender(from), now),
             // The same one twice does no harm, and a QSO may be changed back and forth.
             Some(Packet::Corrected(c)) => self.on_correction(c, sender(from)),
+            Some(Packet::Lookup(call)) => {
+                let mut lookups = lock(&self.lookups);
+                if lookups.len() == MAX_LOOKUPS {
+                    lookups.pop_front();
+                }
+                lookups.push_back(Lookup { call, from: sender(from), at: now });
+            }
             _ => log::debug!("ignored packet: {text}"),
         }
     }
@@ -433,17 +491,24 @@ impl Engine {
         let cfg = self.cfg();
         let what = format!("{} {} {}", c.call, c.band, c.mode);
         let age = (now - c.time).num_seconds();
-        if !c.original {
+        let not_ours = if !c.original {
             // Networked N1MM computers pass on each other's contacts; the audio here is not theirs.
-            self.log(Level::Info, format!("{what} ignored: relayed from station {}", c.station), None);
+            Some(format!("relayed from station {}", c.station))
         } else if cfg.station.is_some_and(|s| s != c.station) {
-            self.log(Level::Info, format!("{what} ignored: station {}", c.station), None);
+            Some(format!("station {}", c.station))
         } else if cfg.radio.is_some_and(|r| r != c.radio) {
-            self.log(Level::Info, format!("{what} ignored: radio {}", c.radio), None);
+            Some(format!("radio {}", c.radio))
+        } else {
+            None
+        };
+        if let Some(reason) = not_ours {
+            self.log(Level::Info, format!("{what} ignored: {reason}"), None);
+            self.track(&c, Outcome::Ignored { reason });
         } else if age.abs() > cfg.post as i64 + CLOCK_SLACK {
             let when = if age > 0 { format!("{age}s ago") } else { format!("{}s in the future", -age) };
-            let text = format!("{what} ignored: logged {when}, check the PC clock");
-            self.alert(Alert::Clock, Level::Warn, text);
+            let reason = format!("logged {when}, check the PC clock");
+            self.alert(Alert::Clock, Level::Warn, format!("{what} ignored: {reason}"));
+            self.track(&c, Outcome::Ignored { reason });
             self.compare(age);
         } else {
             let ch = match (cfg.so2r, c.radio) {
@@ -451,14 +516,64 @@ impl Engine {
                 (true, 2) => Channels::Right,
                 _ => Channels::Stereo,
             };
-            self.log(Level::Info, format!("QSO {what}"), None);
+            let mut start = c.time - TimeDelta::seconds(cfg.pre as i64);
+            let mut text = format!("QSO {what}");
+            if let Some(looked_up) = self.take_lookup(&c, from, cfg.lookback)
+                && looked_up < start
+            {
+                start = looked_up;
+                text += &format!(": recorded from its lookup, {}s before", (c.time - start).num_seconds());
+            }
+            self.log(Level::Info, text, None);
+            self.track(&c, Outcome::Waiting);
             *lock(&self.last_qso) = Some(Instant::now());
             lock(&self.senders).sent(&c, from);
             let end = c.time + TimeDelta::seconds(cfg.post as i64);
-            let start = c.time - TimeDelta::seconds(cfg.pre as i64);
             self.clip(start, end, c, ch, true);
             self.compare(age);
         }
+    }
+
+    /// Where the recording of `c` starts because its call was looked up on the same computer at most
+    /// `lookback` seconds before: at the first time, since the operator may do it again while calling.
+    /// Forgets its lookups, so that they do not count for the next QSO with that station.
+    fn take_lookup(&self, c: &Contact, from: IpAddr, lookback: u32) -> Option<DateTime<Utc>> {
+        let earliest = c.time - TimeDelta::seconds(lookback as i64);
+        let mut lookups = lock(&self.lookups);
+        let its = |l: &Lookup| l.from == from && l.call.eq_ignore_ascii_case(&c.call);
+        let first = lookups.iter().find(|l| its(l) && l.at >= earliest).map(|l| l.at);
+        lookups.retain(|l| !its(l));
+        first.map(|at| (at - TimeDelta::seconds(LOOKUP_LEAD)).max(earliest))
+    }
+
+    /// Notes a QSO that was logged, by its id if it has one. The first with an id counts, but for one
+    /// that was ignored and comes again from the computer that logged it.
+    fn track(&self, c: &Contact, outcome: Outcome) {
+        if c.id.is_empty() {
+            return;
+        }
+        let mut qsos = lock(&self.qsos);
+        if qsos.get(&c.id).is_none_or(|q| matches!(q.outcome, Outcome::Ignored { .. })) {
+            qsos.insert(c.id.clone(), Logged { call: c.call.clone(), time: c.time, outcome });
+        }
+    }
+
+    /// Notes what became of the recording of `c`.
+    fn done(&self, c: &Contact, outcome: Outcome) {
+        if let Some(q) = lock(&self.qsos).get_mut(&c.id) {
+            q.outcome = outcome;
+        }
+    }
+
+    /// The QSO with this id, if it was logged since qsorder started.
+    pub fn logged(&self, id: &str) -> Option<Logged> {
+        let mut q = lock(&self.qsos).get(id)?.clone();
+        if let Outcome::Saved { file, .. } = &q.outcome
+            && !file.is_file()
+        {
+            q.outcome = Outcome::Missing { file: file.clone() };
+        }
+        Some(q)
     }
 
     /// Tells if QSOs keep coming with times that are off by the same.
@@ -497,7 +612,9 @@ impl Engine {
         let mut clips = lock(&self.clips);
         if clips.closed {
             drop(clips);
-            self.log(Level::Warn, format!("{} not recorded: qsorder is shutting down", c.call), None);
+            let reason = "qsorder is shutting down";
+            self.log(Level::Warn, format!("{} not recorded: {reason}", c.call), None);
+            self.done(&c, Outcome::Failed { reason: reason.into() });
             return;
         }
         clips.last_id += 1;
@@ -516,15 +633,21 @@ impl Engine {
                 (Ok(Some(old)), Some(contact)) if clip_path(&old) != clip_path(&contact) => {
                     me.correct(Correction { contact, old_call: old.call, old_time: old.time });
                 }
-                (Err(e), _) => {
+                (Err(e), last) => {
                     drop(clips);
+                    if let Some(c) = last {
+                        me.done(&c, Outcome::Failed { reason: format!("{e:#}") });
+                    }
                     me.alert(Alert::Clip, Level::Error, format!("{text}: {e:#}"));
                 }
                 _ => {}
             }
         });
         if let Err(e) = started {
-            lock(&self.clips).waiting.remove(&id);
+            let c = lock(&self.clips).waiting.remove(&id);
+            if let Some(c) = c {
+                self.done(&c, Outcome::Failed { reason: e.to_string() });
+            }
             self.alert(Alert::Clip, Level::Error, format!("{failed}: {e}"));
         }
     }
@@ -567,6 +690,7 @@ impl Engine {
                         &format!("the recording of {} is silent, check the input device", c.call),
                     );
                 }
+                self.done(&c, Outcome::Saved { file: path.clone(), silent });
                 let (call, band, mode, contest) = (c.call.clone(), c.band.clone(), c.mode.clone(), c.contest.clone());
                 let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
@@ -578,6 +702,7 @@ impl Engine {
                 Some(c)
             }
             Err(e) => {
+                self.done(&c, Outcome::Failed { reason: format!("{e:#}") });
                 self.alert(Alert::Clip, Level::Error, format!("FAILED {shown}: {e:#}"));
                 None
             }
@@ -586,7 +711,12 @@ impl Engine {
 
     /// Handles an edit in the log. A recording that is not written yet gets the right name from the
     /// start.
-    fn on_correction(self: &Arc<Self>, fix: Correction, from: IpAddr) {
+    fn on_correction(self: &Arc<Self>, mut fix: Correction, from: IpAddr) {
+        // The id tells which QSO it is, whatever the packet says about before: TR4W sends the new call
+        // and time as the old ones.
+        if let Some(q) = lock(&self.qsos).get(&fix.contact.id) {
+            (fix.old_call, fix.old_time) = (q.call.clone(), q.time);
+        }
         let mut senders = lock(&self.senders);
         if !senders.may(&fix, from) {
             // Once a minute: anybody on the network could fill the log.
@@ -599,6 +729,9 @@ impl Engine {
             return;
         }
         drop(senders);
+        if let Some(q) = lock(&self.qsos).get_mut(&fix.contact.id) {
+            (q.call, q.time) = (fix.contact.call.clone(), fix.contact.time);
+        }
         let mut clips = lock(&self.clips);
         let Some(c) = clips.waiting.values_mut().find(|c| fix.is_about(c)) else {
             drop(clips);
@@ -697,6 +830,13 @@ impl Engine {
                 corrected = Some(Corrected { id: e.id, clip: clip.clone() });
             }
         }
+        for q in lock(&self.qsos).values_mut() {
+            if let Outcome::Saved { file, .. } = &mut q.outcome
+                && file == from
+            {
+                file.clone_from(&path);
+            }
+        }
         let shown = path.strip_prefix(&dir).unwrap_or(&path).display();
         self.add_event(Level::Info, format!("{what}: {} is now {shown}", name(from)), None, corrected);
         if let Some(f) = self.on_qso_clip.get() {
@@ -790,25 +930,25 @@ impl Engine {
         self.hold.store(false, Ordering::SeqCst);
     }
 
-    /// Receives logger packets forever on the configured port, following changes to it.
+    /// Receives logger packets forever on the configured port and group, following changes to them.
     pub fn serve_udp(self: &Arc<Self>) {
         let mut failed = None;
         loop {
-            let port = self.cfg().port;
-            match UdpSocket::bind(("0.0.0.0", port)) {
+            let at = self.cfg().udp();
+            match at.open() {
                 Ok(sock) => {
-                    lock(&self.heard).port(port, true);
+                    lock(&self.heard).port(at.port, true);
                     if failed.take().is_some() {
-                        self.log(Level::Info, format!("listening on UDP port {port}"), None);
+                        self.log(Level::Info, format!("listening on {at}"), None);
                     }
-                    self.listen(&sock, Some(port));
+                    self.listen(&sock, Some(at));
                 }
                 Err(e) => {
-                    lock(&self.heard).port(port, false);
-                    if failed != Some(port) {
-                        let text = format!("UDP port {port}: {e} (is another qsorder or N1MM plugin running?)");
+                    lock(&self.heard).port(at.port, false);
+                    if failed != Some(at) {
+                        let text = format!("{at}: {e} (is another qsorder or N1MM plugin running?)");
                         self.alert(Alert::Port, Level::Error, text);
-                        failed = Some(port);
+                        failed = Some(at);
                     }
                     thread::sleep(SECOND * 2);
                 }
@@ -816,11 +956,19 @@ impl Engine {
         }
     }
 
-    /// Receives packets on `sock`, until the configured port is no longer `port` (if given).
-    pub fn listen(self: &Arc<Self>, sock: &UdpSocket, port: Option<u16>) {
+    /// Receives packets on `sock`, until the configured port and group are no longer `at` (if given).
+    pub fn listen(self: &Arc<Self>, sock: &UdpSocket, at: Option<Address>) {
         sock.set_read_timeout(Some(Duration::from_millis(500))).ok();
         let mut buf = vec![0u8; 65536];
-        while port.is_none_or(|p| p == lock(&self.cfg).port) {
+        let mut joined = Instant::now();
+        while at.is_none_or(|a| a == lock(&self.cfg).udp()) {
+            if let Some(a) = at
+                && joined.elapsed() > SECOND * 30
+            {
+                // A network may have come only now.
+                a.join(sock).ok();
+                joined = Instant::now();
+            }
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) => self.on_packet_from(&buf[..n], from.ip(), Utc::now()),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
@@ -1202,6 +1350,120 @@ mod tests {
         let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
         lock(&ring).push((0..3 * 8000).map(|n| [((n % 20) * 1000) as i16; 2]), now);
         Engine::new(cfg, ring)
+    }
+
+    /// What the logger sends when `call` is looked up.
+    fn lookup(call: &str) -> String {
+        packet(Utc::now(), call).replace("contactinfo>", "lookupinfo>")
+    }
+
+    /// A packet of a logger that gives QSOs an id.
+    fn with_id(packet: String, id: &str) -> String {
+        packet.replace("<IsOriginal>", &format!("<ID>{id}</ID><IsOriginal>"))
+    }
+
+    #[test]
+    fn a_recording_starts_when_the_call_was_looked_up() {
+        let tmp = Tmp::new("lookup");
+        let now = Utc::now();
+        let time = now - TimeDelta::nanoseconds(now.timestamp_subsec_nanos() as i64); // as in the packets
+        let cfg = Config { pre: 1, post: 0, lookback: 40, dir: tmp.0.clone(), ..Config::default() };
+        let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
+        lock(&ring).push((0..60 * 8000).map(|n| [((n % 20) * 1000) as i16; 2]), now);
+        let e = Engine::new(cfg, ring);
+        let other: IpAddr = "192.0.2.9".parse().unwrap();
+        let look = |call: &str, secs: i64| e.on_packet(lookup(call).as_bytes(), time - TimeDelta::seconds(secs));
+        look("W1AW", 90); // too long ago
+        look("W1AW", 30);
+        look("W1AW", 10);
+        look("G4XYZ", 39); // the lead would be longer than allowed
+        look("K1EL", 41);
+        look("DL1ABC", 0); // as it is logged: only the lead
+        e.on_packet_from(lookup("N0CALL").as_bytes(), other, time - TimeDelta::seconds(20));
+        for call in ["W1AW", "G4XYZ", "K1EL", "DL1ABC", "N0CALL"] {
+            e.on_packet(packet(time, call).as_bytes(), now);
+        }
+        // Again, on another band: the lookups were for the first QSO.
+        e.on_packet(packet(time, "W1AW").replace("<band>14", "<band>7").as_bytes(), now);
+        settle(&e);
+        let mut secs: Vec<(String, String, f32)> = lock(&e.events)
+            .iter()
+            .filter_map(|e| e.clip.clone())
+            .map(|c| (c.call, c.band, c.secs.unwrap().round()))
+            .collect();
+        secs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let want = [("DL1ABC", "14", 3.), ("G4XYZ", "14", 40.), ("K1EL", "14", 1.), ("N0CALL", "14", 1.)];
+        let want = want.into_iter().chain([("W1AW", "14", 33.), ("W1AW", "7", 1.)]);
+        let want: Vec<_> = want.map(|(c, b, s)| (c.to_owned(), b.to_owned(), s)).collect();
+        assert_eq!(secs, want, "{:?}", texts(&e));
+        assert!(texts(&e).iter().any(|t| t == "QSO W1AW 14 CW: recorded from its lookup, 33s before"));
+    }
+
+    #[test]
+    fn a_lookup_alone_saves_nothing_and_can_be_turned_off() {
+        let tmp = Tmp::new("lookup-off");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        e.on_packet(lookup("W1AW").as_bytes(), now);
+        assert!(e.pending() == 0 && texts(&e).is_empty() && !tmp.0.exists());
+        e.set_cfg(Config { lookback: 0, ..e.cfg() });
+        e.on_packet(packet(now, "W1AW").as_bytes(), now);
+        assert_eq!(texts(&e)[0], "QSO W1AW 14 CW");
+        settle(&e);
+    }
+
+    #[test]
+    fn tells_what_became_of_a_qso() {
+        let tmp = Tmp::new("outcome");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let log = |time, call: &str, id: &str| e.on_packet(with_id(packet(time, call), id).as_bytes(), now);
+        let outcome = |id: &str| e.logged(id).map(|q| q.outcome);
+        log(now, "W1AW", "a1");
+        log(now - TimeDelta::minutes(5), "OLD1", "a2");
+        assert!(matches!(outcome("a2"), Some(Outcome::Ignored { reason }) if reason.contains("check the PC clock")));
+        assert!(outcome("a3").is_none() && outcome("").is_none());
+        settle(&e);
+        let Some(Outcome::Saved { file, silent: false }) = outcome("a1") else { panic!("{:?}", outcome("a1")) };
+        assert!(file.is_file());
+
+        // As TR4W corrects a call: only the id tells which QSO it was. More than once, too.
+        for call in ["W1AX", "W1AY"] {
+            e.on_packet(with_id(edit((now, call), (now, call)), "a1").as_bytes(), now);
+            corrected(&e);
+            let q = e.logged("a1").unwrap();
+            let Outcome::Saved { file, .. } = q.outcome else { panic!("{:?}", texts(&e)) };
+            assert!(q.call == call && file.is_file(), "{:?}", texts(&e));
+            assert!(file.file_name().unwrap().to_string_lossy().starts_with(call), "{}", file.display());
+        }
+        assert!(!file.exists(), "renamed, not copied");
+
+        // A delete in the log deletes nothing.
+        let Some(Outcome::Saved { file, .. }) = outcome("a1") else { panic!() };
+        let delete = with_id(packet(now, "W1AY"), "a1").replace("contactinfo>", "contactdelete>");
+        e.on_packet(delete.as_bytes(), now);
+        corrected(&e);
+        assert!(file.is_file() && matches!(outcome("a1"), Some(Outcome::Saved { .. })));
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(outcome("a1"), Some(Outcome::Missing { file }));
+        e.shutdown(true);
+        log(now, "G4XYZ", "a4");
+        assert_eq!(outcome("a4"), Some(Outcome::Failed { reason: "qsorder is shutting down".into() }));
+    }
+
+    #[test]
+    fn another_computer_cannot_take_over_a_qso_with_its_id() {
+        let tmp = Tmp::new("outcome-other");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let other: IpAddr = "192.0.2.3".parse().unwrap();
+        e.on_packet(with_id(packet(now, "W1AW"), "a1").as_bytes(), now);
+        e.on_packet_from(with_id(packet(now, "N0CALL"), "a1").as_bytes(), other, now);
+        settle(&e);
+        e.on_packet_from(with_id(edit((now, "N0CALL"), (now, "N0CAL")), "a1").as_bytes(), other, now);
+        corrected(&e);
+        assert_eq!(e.logged("a1").unwrap().call, "W1AW", "{:?}", texts(&e));
     }
 
     fn corrected(e: &Engine) {

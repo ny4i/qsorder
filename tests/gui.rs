@@ -131,6 +131,31 @@ fn the_logger_light_shows_what_comes_in() {
 }
 
 #[test]
+fn a_logger_can_ask_for_the_recording_of_a_qso() {
+    let s = setup("qso");
+    let ask = |id: &str| -> Value { serde_json::from_str(&s.get(&format!("/api/qso?id={id}"))).unwrap() };
+    assert_eq!(ask("a1"), json!({ "state": "unknown" }));
+    let packet = include_str!("udp-test-packet.xml").replace("<IsOriginal>", "<ID>a1</ID><IsOriginal>");
+    s.engine.on_packet(packet.as_bytes(), chrono::Utc::now());
+    let a = ask("a1");
+    assert_eq!((&a["state"], &a["call"]), (&json!("ignored"), &json!("UT0UM")));
+    assert!(a["reason"].as_str().unwrap().contains("check the PC clock"), "{a}");
+    // Files and folders are not for other computers.
+    let r = s.agent.get(format!("{}/api/qso?id=a1&key=remotekey123", s.url)).header("X-Forwarded-For", "192.0.2.7");
+    assert_eq!(r.call().unwrap().status(), 403);
+}
+
+#[test]
+fn the_multicast_group_is_a_setting() {
+    let s = setup("group");
+    assert_eq!(s.post("/api/config", json!({ "multicast_group": "192.168.1.255" })).0, 400);
+    assert_eq!(s.post("/api/config", json!({ "multicast_group": "239.255.12.60" })).0, 200);
+    assert_eq!(s.engine.cfg().udp().to_string(), "UDP port 12060, multicast group 239.255.12.60");
+    assert_eq!(s.post("/api/config", json!({ "multicast_group": null })).0, 200);
+    assert_eq!(s.engine.cfg().multicast_group, None);
+}
+
+#[test]
 fn a_wrong_clock_shows() {
     let s = setup("clock");
     assert_eq!(s.status()["clock"], Value::Null);

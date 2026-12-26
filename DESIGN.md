@@ -11,7 +11,9 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR. A clip is written as `<name>.mp3.part` and gets its name when it is complete | no external lame.exe; keeps .mp3 output for N1MM playback; a full disk or a crash leaves no half recording |
 | Tags | title: the file name; artist: my call; album: contest; comment: "Qsorder by K3IT", with "Running" or "S&P" before it if the logger sends `IsRunQSO` | recordings can be sorted in any player |
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
-| N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits (`contactreplace`) only rename a recording. Deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
+| N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits (`contactreplace`) only rename a recording, and a call lookup (`lookupinfo`) only makes the recording of the QSO that follows start earlier. Deletes, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
+| UDP port | `src/udp.rs`. Without a multicast group the port is claimed for qsorder alone (`SO_EXCLUSIVEADDRUSE` on Windows, where another program could otherwise share it). With one it is shared (`SO_REUSEADDR`), and the group is joined on every network of this computer (`if-addrs`) and on loopback, again every 30 s in case a network came later | of several programs that share a port, only one gets a packet sent to one address; in a group each gets a copy. The system's default network for multicast may be a VPN's or a virtual one |
+| Asking about a QSO | `GET /api/qso?id=`, from this computer only: what became of the recording of the QSO with that `ID`, kept in memory for the session | UDP tells the logger nothing, not even that the packet came |
 | GUI | local web page (polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |
 | Logger light | a dot beside the UDP port (`src/logger.rs`): nothing heard, heard but no QSO yet, QSOs come in, none for 30 min, port not usable. Its tooltip says what to check in N1MM | a logger that is set up wrong must not look like one with nothing to tell yet |
 | Web server | `axum` on `hyper`, on one tokio thread (`src/http.rs`); answers are made on threads of their own, since some block; at most 100 connections for this computer and 100 for others; limits on the size and the time of a request (hyper's), and on the time a client takes nothing (`tokio-io-timeout`) | widely used and maintained, and goes on after an accept error; it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
@@ -27,7 +29,11 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
-- The capture callback copies samples into one fixed ring of `pre + post + 10 s`, indexed by an
+- A clip starts `pre` seconds before the QSO, or 3 s before the first lookup of its call from the same
+  computer, if that is earlier and at most `lookback` seconds before the QSO. The lookup counts at the
+  time it arrives, since its packet need not have one. It is used once, so that a second QSO with the
+  station does not start at the first one's lookup.
+- The capture callback copies samples into one fixed ring of `max(pre, lookback) + post + 10 s`, indexed by an
   **absolute frame counter**. With each block it also stores a `(UTC wall clock, frame)` anchor.
 - QSO with timestamp `ts` (N1MM's clock, the same PC clock as ours) maps to
   `frame(ts) = anchor.frame + (ts − anchor.time)·rate`.
@@ -71,6 +77,8 @@ opt-in uploader to qsorder.hamradiomap.com.
 - N1MM sends an edit as a `contactdelete`, then a `contactreplace` with all fields as they are now, the
   contact's `ID`, and the call and time from before (`oldcall`, `oldtimestamp`). Without the last two it
   is ignored, and so is a delete, also one that no `contactreplace` follows.
+- TR4W puts the new call and time in `oldcall` and `oldtimestamp`. So for a QSO of this session the call
+  and time remembered for its `ID` count, not those in the packet.
 - A clip that still waits for its audio is found by the `ID`, or by the old call and time, and gets the
   right name from the start. The audio stays the span around the time first logged.
 - A clip on disk is found by its name: `<oldcall>_de_<mycall>_…_<oldtimestamp>Z_…`, among this session's
@@ -197,6 +205,7 @@ src/main.rs     CLI, port prompt, Ctrl+C / console-close handling
 src/app.rs      startup shared by the CLI and the desktop app
 src-tauri/      desktop app: window, tray, first-start folder and port dialogs, installers
 src/ring.rs     frame ring + clock anchor
+src/udp.rs      the socket for the logger's packets: a port of its own, or a multicast group
 src/n1mm.rs     packet + timestamp parsing
 src/logger.rs   the light that shows whether the logger is heard
 src/clock.rs    whether the clocks of the logger, this PC and the internet agree

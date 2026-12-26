@@ -1,4 +1,5 @@
-//! N1MM Logger+ UDP packets: `<contactinfo>` for a new contact, `<contactreplace>` for an edited one.
+//! N1MM Logger+ UDP packets: `<contactinfo>` for a new contact, `<contactreplace>` for an edited one,
+//! `<lookupinfo>` for a call that is looked up, before there is a contact.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use std::path::{Path, PathBuf};
@@ -70,7 +71,9 @@ pub enum Packet {
     /// N1MM's `<contactreplace>`, if it has the old call and time: without them there is no telling
     /// which contact it is about.
     Corrected(Correction),
-    /// Anything else, with its name: deletes, lookups, scores, spots, radio info...
+    /// The call in a `<lookupinfo>`: the operator is about to work it, perhaps.
+    Lookup(String),
+    /// Anything else, with its name: deletes, scores, spots, radio info...
     Other(String),
 }
 
@@ -81,6 +84,8 @@ pub fn read(xml: &str, now: DateTime<Utc>) -> Option<Packet> {
     let name = root.tag_name().name();
     let known = if name.eq_ignore_ascii_case("contactreplace") {
         correction(root, now).map(Packet::Corrected)
+    } else if name.eq_ignore_ascii_case("lookupinfo") {
+        Some(text(root, "call")).filter(|c| !c.is_empty()).map(Packet::Lookup)
     } else if NOT_CONTACTS.iter().any(|t| name.eq_ignore_ascii_case(t)) {
         None
     } else {
@@ -211,6 +216,14 @@ mod tests {
         assert_eq!((run("1"), run("True"), run("False"), run("")), (Some(true), Some(true), Some(false), None));
         let relayed = parse(&PACKET.replace("<IsOriginal>True", "<IsOriginal>False"), Utc::now()).unwrap();
         assert!(!relayed.original);
+    }
+
+    #[test]
+    fn reads_the_call_of_a_lookup() {
+        let lookup = PACKET.replace("contactinfo", "lookupinfo");
+        assert_eq!(read(&lookup, Utc::now()), Some(Packet::Lookup("UT0UM".into())));
+        let empty = lookup.replace("<call>UT0UM<", "<call><");
+        assert_eq!(read(&empty, Utc::now()), Some(Packet::Other("lookupinfo".into())));
     }
 
     #[test]

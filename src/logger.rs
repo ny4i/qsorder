@@ -56,6 +56,7 @@ impl Heard {
     pub fn packet(&mut self, p: &Packet, now: Instant) {
         match p {
             Packet::New(_) | Packet::Corrected(_) => self.qso = Some(now),
+            Packet::Lookup(_) => self.other = Some((now, "lookupinfo".into())),
             // Whoever sent it chose the name.
             Packet::Other(name) => self.other = Some((now, name.chars().take(30).collect())),
         }

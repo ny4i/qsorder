@@ -7,6 +7,7 @@ use crate::{
     engine::{Alert, Engine, Level, lock},
     hotkey,
     ring::Ring,
+    udp::Address,
     update::Updates,
     upload::{self, Uploader},
     web::{self, Gui},
@@ -14,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -112,6 +113,9 @@ pub fn start(
         format!("  output     {}", std::path::absolute(&c.dir)?.display()),
         format!("  UDP port   {}", c.port),
     ];
+    if let Some(g) = c.multicast_group {
+        s.push(format!("  multicast  group {g}"));
+    }
     if c.so2r {
         s.push("  SO2R       radio 1 = left, radio 2 = right".into());
     }
@@ -203,8 +207,8 @@ pub fn start(
     } else {
         dir?;
         opened?;
-        if !udp_port_free(c.port) {
-            bail!("UDP port {} is in use (another qsorder or N1MM plugin?), pick another with -P", c.port);
+        if !c.udp().free() {
+            bail!("{} is in use (another qsorder or N1MM plugin?), pick another with -P", c.udp());
         }
     }
     let e = Arc::clone(&engine);
@@ -242,22 +246,16 @@ fn input_notice(engine: &Engine, n: audio::Notice) {
     engine.alert(about, level, text);
 }
 
-/// True if nothing else listens on this UDP port. Binding is exclusive here: std sets no
-/// SO_REUSEADDR, so a second qsorder (or an N1MM plugin) on the port makes the bind fail.
-pub fn udp_port_free(port: u16) -> bool {
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+/// The first free UDP port after the one of `at`, trying the next 20.
+pub fn next_free_udp(at: Address) -> Option<u16> {
+    (at.port.checked_add(1)?..=at.port.saturating_add(20)).find(|&port| Address { port, ..at }.free())
 }
 
-/// The first free UDP port after `port`, trying the next 20.
-pub fn next_free_udp(port: u16) -> Option<u16> {
-    (port.checked_add(1)?..=port.saturating_add(20)).find(|&p| udp_port_free(p))
-}
-
-/// Like `udp_port_free`, but after a restart gives the previous process a few seconds to let go.
-pub fn udp_port_free_after(port: u16, restarted: bool) -> bool {
+/// Whether the UDP port can be used. After a restart, gives the previous process a few seconds to let go.
+pub fn udp_port_free_after(at: Address, restarted: bool) -> bool {
     let until = Instant::now() + Duration::from_secs(if restarted { 5 } else { 0 });
     loop {
-        if udp_port_free(port) {
+        if at.free() {
             return true;
         }
         if Instant::now() >= until {
@@ -324,12 +322,14 @@ pub fn open(target: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::UdpSocket;
 
     #[test]
     fn next_free_udp_skips_a_bound_port() {
         let held = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         let port = held.local_addr().unwrap().port();
-        assert!(!udp_port_free(port));
-        assert_ne!(next_free_udp(port - 1), Some(port));
+        let at = |port| Address { port, group: None };
+        assert!(!at(port).free());
+        assert_ne!(next_free_udp(at(port - 1)), Some(port));
     }
 }

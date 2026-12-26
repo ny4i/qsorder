@@ -18,6 +18,7 @@ getrandom = "0.4.4"
 global-hotkey = { version = "0.11.0", optional = true }
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+if-addrs = "0.16.0"
 log = "0.4.35"
 md-5 = "0.11.0"
 mp3lame-encoder = "0.2.2" # LAME 3.100 (0.3 bundles an unreleased LAME 4.0 snapshot)
@@ -26,6 +27,7 @@ redb = "5.0.1"
 roxmltree = "0.21.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1.55.0", features = ["net", "rt", "sync", "time"] }
 tokio-io-timeout = "1.2.1"
 tokio-util = { version = "0.7", features = ["io", "io-util"] }

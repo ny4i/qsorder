@@ -51,6 +51,7 @@ override them for that run.
 |---|---|---|
 | `-b, --pre` | 25 | seconds before the QSO (replaces 2.x `-l`, which still works) |
 | `-d, --delay` | 20 | seconds after the QSO |
+| `--lookback` | 300 | start the recording [when the call was looked up](#long-pileups), if that was at most this many seconds before the QSO; `0` turns it off |
 | `-i, --device` | system default | input index or part of its name |
 | `-q, --query-inputs` | — | list input devices and exit |
 | `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sampling-rate) |
@@ -59,6 +60,7 @@ override them for that run.
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
+| `--multicast-group` | none | [multicast group](#several-programs-on-one-port) the logger sends to, such as `239.255.12.60` |
 | `-p, --path` | see below | output directory: on first run, N1MM's `QsoRecording` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
@@ -73,15 +75,26 @@ How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet 
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
 delay captures the tail end of a contact after it was entered into the log. The MP3 tags hold your
 callsign (artist), the contest (album) and, if the logger tells, whether you were running or in S&P
-(comment). Edits, deletions, call lookups, score reports and spots never trigger a recording. Pressing the hotkey
+(comment). Edits, deletions, call lookups, score reports and spots never trigger a recording by themselves. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
+
+<a name="long-pileups"></a>
+**Long pileups.** If the logger broadcasts a call lookup (`<lookupinfo>`) before the QSO, the recording
+starts 3 seconds before it, so all your calls are in it, not only the last `--pre` seconds. TR4W sends
+one when you click a spot in the band map, or type a call and press Space; its UDP destination needs
+the lookup stream. Do that before you start calling. The first lookup of the last 5 minutes counts (see
+`--lookback`), and a recording is never shorter than without one. The call must be the one you log:
+after correcting it, press Space again. A lookup without a QSO saves nothing. The buffer for 5 minutes
+takes about 60 MB of memory with a 48 kHz input. Recordings longer than about 2 minutes are not
+uploaded: the site does not take them.
 
 **Corrections.** When you correct a QSO in the N1MM log (the call or the time, for example), its
 recording gets the new name and tags as well, during the contest or later, so N1MM still finds it.
 The audio stays as it is. If the recording was uploaded, it goes to the site again under its new
 name, and then the copy with the old name is removed there. Deleting a QSO from the log does not delete
-its recording.
+its recording. TR4W's corrections name only the new call and time, so they work for QSOs logged since
+qsorder was started.
 
 Corrections count only if they come from the computer that sent the QSO, or from the one that qsorder
 runs on. If N1MM runs on another computer, recordings from before qsorder was started can be corrected once it
@@ -302,6 +315,31 @@ log window, recordings must be in `…\Documents\N1MM Logger+\QsoRecording`, whi
 output folder when N1MM+ is installed. Early 4.x betas used `Contest Recordings` instead: if yours is
 still set to that, change it in Config. See also the
 [N1MM third-party software notes](https://n1mmwp.hamdocs.com/appendices/third-party-software/#qsorder-by-vasily-k3it).
+
+### Several programs on one port
+
+Only one program can listen on a UDP port of a computer, and qsorder claims its port, so that no other
+one takes QSOs away unnoticed. If other programs need the logger's packets too, let the logger send to a
+multicast group instead of an IP address, for example `239.255.12.60`, port 12060, and enter the group in
+Config (or `--multicast-group`). Every program that joins the group gets its own copy. All programs on
+that port must do so: one that listens without the group still keeps the others out. qsorder also hears
+packets sent to this computer or to the whole network on that port, and records a QSO that comes both
+ways once.
+
+With the logger on another computer, make sure that it sends the group's packets out on your local network: with a
+VPN or virtual machines installed, the system may pick another one. On the same computer it does not matter.
+
+### Was a QSO recorded?
+
+A logger on the same computer can ask, with the `<ID>` it sent for the QSO:
+
+```
+GET http://127.0.0.1:8873/api/qso?id=<ID>
+{"call":"W1AW","state":"saved","file":"C:\\...\\W1AW_de_K3IT_...mp3","silent":false}
+```
+
+`state` is `waiting` (for the seconds after the QSO), `saved`, `missing` (the file is gone), `failed` or
+`ignored` (both with a `reason`), or `unknown` for a QSO that was not heard since qsorder started.
 
 ### Multi-station setups
 
