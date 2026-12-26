@@ -74,6 +74,8 @@ const MAX_CORRECTIONS: usize = 20_000;
 const MAX_LOOKUPS: usize = 1000;
 /// A recording that starts at the lookup of the call starts this many seconds before it.
 const LOOKUP_LEAD: i64 = 3;
+/// Instead of the contest in the names of recordings of earlier attempts to work a station.
+const ATTEMPTS: &str = "ATTEMPTS";
 /// The rows of one contact are logged within this many seconds.
 const ROWS_APART: i64 = 5;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
@@ -490,7 +492,7 @@ impl Engine {
     /// QSO clips still in the event list: event id and file.
     pub fn qso_clips(&self) -> Vec<(u64, PathBuf)> {
         let events = lock(&self.events);
-        let qso = |c: &&Clip| c.secs.is_some() && c.call != "HOTKEY";
+        let qso = |c: &&Clip| c.secs.is_some() && c.call != "HOTKEY" && c.contest != ATTEMPTS;
         events.iter().filter_map(|e| e.clip.as_ref().filter(qso).map(|c| (e.id, c.path.clone()))).collect()
     }
 
@@ -559,13 +561,21 @@ impl Engine {
             };
             let mut start = c.time - TimeDelta::seconds(cfg.pre as i64);
             let mut text = format!("QSO {what}");
-            if let Some(looked_up) = self.take_lookup(&c, from, cfg.lookback)
-                && looked_up < start
+            let lookups = self.take_lookups(&c, from, cfg.lookback);
+            if let Some((_, last)) = lookups
+                && last < start
             {
-                start = looked_up;
+                start = last;
                 text += &format!(": recorded from its lookup, {}s before", (c.time - start).num_seconds());
             }
             self.log(Level::Info, text, None);
+            if let Some((first, _)) = lookups
+                && (start - first).num_seconds() > LOOKUP_LEAD
+            {
+                // Not the QSO's: it has no id, so that nobody gets it for the QSO's recording.
+                let attempts = Contact { contest: ATTEMPTS.into(), time: first, id: String::new(), ..c.clone() };
+                self.clip(first, start, attempts, ch, false);
+            }
             if !self.track(&c, Outcome::Waiting) {
                 c.id.clear(); // it is another QSO's
             }
@@ -577,16 +587,20 @@ impl Engine {
         }
     }
 
-    /// Where the recording of `c` starts because its call was looked up on the same computer at most
-    /// `lookback` seconds before: at the first time, since the operator may do it again while calling.
-    /// Forgets its lookups, so that they do not count for the next QSO with that station.
-    fn take_lookup(&self, c: &Contact, from: IpAddr, lookback: u32) -> Option<DateTime<Utc>> {
+    /// Where recordings start because of the first and the last lookup of the call of `c` on the same
+    /// computer, at most `lookback` seconds before. The QSO's starts at the last: the logger looks a
+    /// call up again when the operator gave up and tries once more, and does not tell about giving up.
+    /// Forgets the lookups, so that they do not count for the next QSO with that station.
+    fn take_lookups(&self, c: &Contact, from: IpAddr, lookback: u32) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let earliest = c.time - TimeDelta::seconds(lookback as i64);
         let mut lookups = lock(&self.lookups);
         let its = |l: &Lookup| l.from == from && l.call.eq_ignore_ascii_case(&c.call);
-        let first = lookups.iter().find(|l| its(l) && l.at >= earliest).map(|l| l.at);
+        let start = |l: &Lookup| (l.at - TimeDelta::seconds(LOOKUP_LEAD)).max(earliest);
+        let mut starts = lookups.iter().filter(|l| its(l) && l.at >= earliest).map(start);
+        let first = starts.next();
+        let both = first.map(|first| (first, starts.next_back().unwrap_or(first)));
         lookups.retain(|l| !its(l));
-        first.map(|at| (at - TimeDelta::seconds(LOOKUP_LEAD)).max(earliest))
+        both
     }
 
     /// Whether `c` is a contact that is being recorded already: TR4W logs one with a station in two
@@ -638,7 +652,7 @@ impl Engine {
         let year = format!("_{}", time.year());
         let of_year = |p: &PathBuf| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
-            name.ends_with(&year) && !name.starts_with("AUDIO_")
+            name.ends_with(&year) && !name.starts_with("AUDIO_") && !name.starts_with(ATTEMPTS)
         };
         let mut files: Vec<PathBuf> = files_in(self.cfg().dir).filter(of_year).flat_map(files_in).collect();
         files.sort(); // the first of several with the same name, before "_2"
@@ -696,7 +710,7 @@ impl Engine {
     }
 
     /// Writes `[start, end)` to the contact's file once the wall clock has passed `end`. `qso`:
-    /// a logged contact, not a hotkey or Snap clip.
+    /// a logged contact, not a hotkey or Snap clip or an earlier attempt.
     fn clip(self: &Arc<Self>, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels, qso: bool) {
         let mut clips = lock(&self.clips);
         if clips.closed {
@@ -1479,14 +1493,62 @@ mod tests {
         let mut secs: Vec<(String, String, f32)> = lock(&e.events)
             .iter()
             .filter_map(|e| e.clip.clone())
-            .map(|c| (c.call, c.band, c.secs.unwrap().round()))
+            .map(|c| (if c.contest == ATTEMPTS { c.contest } else { c.call }, c.band, c.secs.unwrap().round()))
             .collect();
         secs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let want = [("DL1ABC", "14", 3.), ("G4XYZ", "14", 40.), ("K1EL", "14", 1.), ("N0CALL", "14", 1.)];
-        let want = want.into_iter().chain([("W1AW", "14", 33.), ("W1AW", "7", 1.)]);
+        let want = [("ATTEMPTS", "14", 20.)].into_iter().chain(want);
+        let want = want.chain([("W1AW", "14", 13.), ("W1AW", "7", 1.)]);
         let want: Vec<_> = want.map(|(c, b, s)| (c.to_owned(), b.to_owned(), s)).collect();
         assert_eq!(secs, want, "{:?}", texts(&e));
-        assert!(texts(&e).iter().any(|t| t == "QSO W1AW 14 CW: recorded from its lookup, 33s before"));
+        assert!(texts(&e).iter().any(|t| t == "QSO W1AW 14 CW: recorded from its lookup, 13s before"));
+    }
+
+    #[test]
+    fn earlier_attempts_are_kept_apart_from_the_qso() {
+        let tmp = Tmp::new("attempts");
+        let now = Utc::now();
+        let time = now - TimeDelta::nanoseconds(now.timestamp_subsec_nanos() as i64);
+        let cfg = Config { pre: 5, post: 0, dir: tmp.0.clone(), ..Config::default() };
+        let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
+        lock(&ring).push((0..55 * 8000).map(|n| [((n % 20) * 1000) as i16; 2]), now);
+        let e = Engine::new(cfg, ring);
+        // Given up with Esc, twice a dupe, and then worked: as NY4I did.
+        for secs in [43, 35, 26, 13] {
+            e.on_packet(lookup("W1AW/4").as_bytes(), time - TimeDelta::seconds(secs));
+        }
+        // The logger sends it twice at once: that is no other attempt.
+        for _ in 0..2 {
+            e.on_packet(lookup("K1EL").as_bytes(), time - TimeDelta::seconds(8));
+        }
+        // Again just before it is logged: the QSO has its usual length.
+        for secs in [10, 2] {
+            e.on_packet(lookup("DL1ABC").as_bytes(), time - TimeDelta::seconds(secs));
+        }
+        for (call, id) in [("W1AW/4", "a1"), ("K1EL", "a2"), ("DL1ABC", "a3")] {
+            e.on_packet(with_id(packet(time, call), id).as_bytes(), now);
+        }
+        settle(&e);
+        let mut clips: Vec<Clip> = lock(&e.events).iter().filter_map(|e| e.clip.clone()).collect();
+        clips.sort_by(|a, b| (&a.call, &a.contest).cmp(&(&b.call, &b.contest)));
+        let secs: Vec<_> = clips.iter().map(|c| (&*c.call, &*c.contest, c.secs.unwrap().round())).collect();
+        let want = [
+            ("DL1ABC", ATTEMPTS, 8.),
+            ("DL1ABC", "OKOMDX_DX", 5.),
+            ("K1EL", "OKOMDX_DX", 11.),
+            ("W1AW/4", ATTEMPTS, 30.),
+            ("W1AW/4", "OKOMDX_DX", 16.),
+        ];
+        assert_eq!(secs, want, "{:?}", texts(&e));
+        let (attempts, qso) = (&clips[3].path, &clips[4].path);
+        let first = time - TimeDelta::seconds(46);
+        assert!(attempts.parent().unwrap().ends_with(format!("ATTEMPTS_{}", first.year())));
+        assert_eq!((encode::id_of(attempts), encode::id_of(qso).as_deref()), (None, Some("a1")));
+        assert!(e.qso_clips().len() == 3 && e.qso_clips().iter().all(|(_, p)| p != attempts));
+        assert!(crate::upload::names::upload_check(attempts).is_err());
+        assert_eq!(e.find("", first, Some("W1AW/4")), None, "nobody gets it for a QSO");
+        let Some(Outcome::Saved { file, .. }) = e.logged("a1").map(|q| q.outcome) else { panic!("{:?}", texts(&e)) };
+        assert_eq!(&file, qso);
     }
 
     #[test]
@@ -1579,7 +1641,7 @@ mod tests {
             "W1AW/9 {} UTC CW, 14.02547 MHz, sent 599 2, received 599 32, S&P, Qsorder by K3IT, ID a1",
             now.format("%Y-%m-%d %H:%M:%S")
         );
-        let genre = "TPE1\0\0\0\x07\0\0\x03W1AW/9";
+        let genre = "TPE1\0\0\0\x07\0\0\x03W1AW-9";
         for text in [&about, genre, "OKOMDX_DX", "TPOS\0\0\0\x02\0\0\x031", "20m-CW", &tag_time(time(0))] {
             assert!(data.windows(text.len()).any(|w| w == text.as_bytes()), "{text}");
         }

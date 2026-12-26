@@ -29,10 +29,14 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
-- A clip starts `pre` seconds before the QSO, or 3 s before the first lookup of its call from the same
+- A clip starts `pre` seconds before the QSO, or 3 s before the last lookup of its call from the same
   computer, if that is earlier and at most `lookback` seconds before the QSO. The lookup counts at the
   time it arrives, since its packet need not have one. It is used once, so that a second QSO with the
   station does not start at the first one's lookup.
+- Loggers do not tell that the operator gave up (Esc). Another lookup of the same call means a new
+  attempt, so the QSO starts there. What lies between the first lookup and that start goes to
+  `ATTEMPTS_<year>/`, without the QSO's ID, in case it belonged to the QSO after all. Attempts with
+  no QSO after them are not saved.
 - The capture callback copies samples into one fixed ring of `max(pre, lookback) + post + 10 s`, indexed by an
   **absolute frame counter**. With each block it also stores a `(UTC wall clock, frame)` anchor.
 - QSO with timestamp `ts` (N1MM's clock, the same PC clock as ours) maps to
@@ -107,7 +111,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   names included). Hotkey/Snap clips and continuous files never reach it. A clip that peaks below
   -60 dBFS is silent: it is not queued, and `scans` remembers it as `content: silent`, so it does not
   come back as an older recording. `upload::names::upload_check` is a second
-  filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`,
+  filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/` or `ATTEMPTS_<year>/`,
   and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded). The
   band may have a decimal comma (`3,5MHz`: N1MM on a PC with such settings), and the contest may have
   spaces and apostrophes (`CQ WPX Contest`). Both are sent unchanged because the server finds existing

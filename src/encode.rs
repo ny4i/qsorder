@@ -72,14 +72,16 @@ impl Tags {
             frames.extend([0, 0, encoding]); // no flags
             frames.extend(text.as_bytes());
         };
+        // Windows takes a slash in these two for the end of a name: W1AW/3PA would be two artists.
+        let whole = |call: &str| call.replace('/', "-");
         for (name, text) in [
             (b"TIT2", &self.title),
-            (b"TPE1", &self.artist),
+            (b"TPE1", &whole(&self.artist)),
             (b"TPE2", &self.album_artist),
             (b"TALB", &self.album),
             (b"TCON", &self.genre),
             (b"TPOS", &self.disc),
-            (b"TCOM", &self.composer),
+            (b"TCOM", &whole(&self.composer)),
             (b"TDRC", &self.date),
             (b"GRP1", &self.grouping),
         ] {
@@ -301,7 +303,9 @@ mod tests {
     fn tags_hold_the_contact() {
         let tags = Tags {
             title: "W8DF_de_NY4I".into(),
-            artist: "W8DF".into(),
+            artist: "W1AW/3PA".into(),
+            album_artist: "NY4I/4".into(),
+            composer: "NY4I/4".into(),
             album: "Caf\u{e9}\n".into(),
             genre: "S&P".into(),
             date: "2026-12-26T16:48:32".into(),
@@ -312,9 +316,11 @@ mod tests {
         let comment = format!("eng\0{}, Qsorder by K3IT, ID a1\0", "?".repeat(MAX_TEXT));
         let want = [
             ("TIT2", "W8DF_de_NY4I"),
-            ("TPE1", "W8DF"),
+            ("TPE1", "W1AW-3PA"),
+            ("TPE2", "NY4I/4"),
             ("TALB", "Caf\u{e9}"),
             ("TCON", "S&P"),
+            ("TCOM", "NY4I-4"),
             ("TDRC", "2026-12-26T16:48:32"),
             ("COMM", &comment),
         ];

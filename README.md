@@ -82,8 +82,10 @@ you hear something interesting, even when N1MM is not running.
 **Long pileups.** If the logger broadcasts a call lookup (`<lookupinfo>`) before the QSO, the recording
 starts 3 seconds before it, so all your calls are in it, not only the last `--pre` seconds. TR4W sends
 one when you click a spot in the band map, or type a call and press Space; its UDP destination needs
-the lookup stream. Do that before you start calling. The first lookup of the last 5 minutes counts (see
-`--lookback`), and a recording is never shorter than without one. The call must be the one you log:
+the lookup stream. Do that before you start calling. The latest lookup of the call counts, if it was in
+the last 5 minutes (see `--lookback`), and a recording is never shorter than without one. If you gave
+up and tried again, the audio from the first lookup up to the QSO's recording is saved too, in
+`ATTEMPTS_<year>/`: it is not the QSO's recording, and is never uploaded. The call must be the one you log:
 after correcting it, press Space again. A lookup without a QSO saves nothing. The buffer for 5 minutes
 takes about 60 MB of memory with a 48 kHz input. Recordings longer than about 2 minutes are not
 uploaded: the site does not take them.
@@ -106,12 +108,12 @@ As far as the logger tells:
 | field | | example |
 |---|---|---|
 | Title | `TIT2` | the file name |
-| Lead artist | `TPE1` | the station worked: `W8DF` |
+| Lead artist | `TPE1` | the station worked: `W8DF`, or `W1AW-3PA` for W1AW/3PA, which Windows would show as two artists |
 | Album artist | `TPE2` | your call: `NY4I` |
 | Album | `TALB` | the contest: `POTA` |
 | Genre | `TCON` | `CQ` or `S&P` |
 | Disc number | `TPOS` | the radio: `1` |
-| Composer | `TCOM` | the operator: `NY4I` |
+| Composer | `TCOM` | the operator, with `-` for `/` too: `NY4I` |
 | Recording date | `TDRC` | when the QSO was logged, UTC: `2026-12-26T16:48:32` |
 | Grouping | `GRP1` | band and mode: `20m-USB` |
 | Comment | `COMM` | all of it to read, with frequency, exchanges and the logger's ID of the QSO |
