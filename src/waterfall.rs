@@ -51,7 +51,7 @@ pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, pick: fn(&Frame) -> f
         })
         .collect();
     let scale = 2.0 / window.iter().sum::<f32>() / 32768.0; // full-scale sine = 0 dB
-    let twiddles: Vec<(f32, f32)> = (0..n / 2).map(|i| (-TAU * i as f32 / n as f32).sin_cos()).collect();
+    let twiddles = twiddles(n);
 
     let mut data = Vec::with_capacity((next - first) as usize * bins);
     let mut x = vec![(0.0, 0.0); n];
@@ -70,8 +70,13 @@ pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, pick: fn(&Frame) -> f
     Columns { next, bins, bin_hz, data }
 }
 
-/// In-place radix-2 FFT of `(re, im)` pairs; `twiddles[i]` is `(sin, cos)` of `-2πi/n`.
-fn fft(x: &mut [(f32, f32)], twiddles: &[(f32, f32)]) {
+/// What `fft` needs for `n` pairs: `(sin, cos)` of `-2πi/n`.
+pub fn twiddles(n: usize) -> Vec<(f32, f32)> {
+    (0..n / 2).map(|i| (-TAU * i as f32 / n as f32).sin_cos()).collect()
+}
+
+/// In-place radix-2 FFT of `(re, im)` pairs, a power of two of them.
+pub fn fft(x: &mut [(f32, f32)], twiddles: &[(f32, f32)]) {
     let n = x.len();
     for i in 1..n {
         let j = i.reverse_bits() >> (usize::BITS - n.trailing_zeros());

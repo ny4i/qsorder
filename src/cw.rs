@@ -19,7 +19,11 @@
 
 use std::{collections::VecDeque, f32::consts::TAU};
 
-use crate::{encode::Channels, ring::Frame};
+use crate::{
+    encode::Channels,
+    ring::Frame,
+    waterfall::{fft, twiddles},
+};
 
 /// Samples per second that the decoder works with.
 const RATE: usize = 4000;
@@ -207,22 +211,9 @@ fn fit(points: &[f32], dot: f32, level: f32, out: &mut Vec<Interval>) -> f32 {
 }
 
 /// The power of each frequency in `x`, up to half the sample rate.
-fn spectrum(x: &[f32], hamming: &[f32], turns: &[(f32, f32)]) -> Vec<f32> {
-    let bits = FFT.trailing_zeros();
-    let mut f: Vec<(f32, f32)> =
-        (0..FFT).map(|i| i.reverse_bits() >> (usize::BITS - bits)).map(|i| (x[i] * hamming[i], 0.0)).collect();
-    let mut half = 1;
-    while half < FFT {
-        for start in (0..FFT).step_by(2 * half) {
-            for k in 0..half {
-                let ((c, s), (a, b), (re, im)) = (turns[k * (FFT / 2 / half)], f[start + k], f[start + k + half]);
-                let (re, im) = (c * re - s * im, s * re + c * im);
-                f[start + k] = (a + re, b + im);
-                f[start + k + half] = (a - re, b - im);
-            }
-        }
-        half *= 2;
-    }
+fn spectrum(x: &[f32], hamming: &[f32], twiddles: &[(f32, f32)]) -> Vec<f32> {
+    let mut f: Vec<_> = x.iter().zip(hamming).map(|(x, h)| (x * h, 0.0)).collect();
+    fft(&mut f, twiddles);
     f[..FFT / 2].iter().map(|(re, im)| re * re + im * im).collect()
 }
 
@@ -263,7 +254,7 @@ impl Text {
 pub fn decode(audio: &[f32]) -> Vec<Word> {
     let hamming = |n: usize| (0..n).map(|i| 0.54 - 0.46 * (TAU * i as f32 / n as f32).cos()).collect::<Vec<_>>();
     let (pitch_window, tone_window) = (hamming(FFT), hamming(TONE));
-    let turns: Vec<_> = (0..FFT / 2).map(|i| (-TAU * i as f32 / FFT as f32).sin_cos()).map(|(s, c)| (c, s)).collect();
+    let twiddles = twiddles(FFT);
 
     // A high-pass filter, after a window of silence.
     let angle = TAU * PITCH_HZ.start() / RATE as f32;
@@ -303,7 +294,7 @@ pub fn decode(audio: &[f32]) -> Vec<Word> {
         // The strongest tone. ggmorse keeps the spectra in a ring, and takes the older half of them
         // whenever its newest one is in the second half of that.
         spectra.pop_front();
-        spectra.push_back(spectrum(&x[end - FFT..end], &pitch_window, &turns));
+        spectra.push_back(spectrum(&x[end - FFT..end], &pitch_window, &twiddles));
         let head = (step + 1) % rows;
         let skip = if head + rows / 2 >= rows { rows - head } else { rows / 2 };
         let mut strongest = (0.0, 0.0);
