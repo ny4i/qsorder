@@ -74,6 +74,8 @@ const MAX_CORRECTIONS: usize = 20_000;
 const MAX_LOOKUPS: usize = 1000;
 /// A recording that starts at the lookup of the call starts this many seconds before it.
 const LOOKUP_LEAD: i64 = 3;
+/// The rows of one contact are logged within this many seconds.
+const ROWS_APART: i64 = 5;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
 /// allows for small clock differences between networked PCs.
 const CLOCK_SLACK: i64 = 2;
@@ -504,7 +506,7 @@ impl Engine {
         }
     }
 
-    fn on_contact(self: &Arc<Self>, c: Contact, from: IpAddr, now: DateTime<Utc>) {
+    fn on_contact(self: &Arc<Self>, mut c: Contact, from: IpAddr, now: DateTime<Utc>) {
         let cfg = self.cfg();
         let what = format!("{} {} {}", c.call, c.band, c.mode);
         let age = (now - c.time).num_seconds();
@@ -527,6 +529,8 @@ impl Engine {
             self.alert(Alert::Clock, Level::Warn, format!("{what} ignored: {reason}"));
             self.track(&c, Outcome::Ignored { reason });
             self.compare(age);
+        } else if self.is_another_row(&c) {
+            self.log(Level::Info, format!("{what}: another row of the same QSO, one recording for both"), None);
         } else {
             let ch = match (cfg.so2r, c.radio) {
                 (true, 1) => Channels::Left,
@@ -542,7 +546,9 @@ impl Engine {
                 text += &format!(": recorded from its lookup, {}s before", (c.time - start).num_seconds());
             }
             self.log(Level::Info, text, None);
-            self.track(&c, Outcome::Waiting);
+            if !self.track(&c, Outcome::Waiting) {
+                c.id.clear(); // it is another QSO's
+            }
             *lock(&self.last_qso) = Some(Instant::now());
             lock(&self.senders).sent(&c, from);
             let end = c.time + TimeDelta::seconds(cfg.post as i64);
@@ -563,16 +569,28 @@ impl Engine {
         first.map(|at| (at - TimeDelta::seconds(LOOKUP_LEAD)).max(earliest))
     }
 
+    /// Whether `c` is a contact that is being recorded already: TR4W logs one with a station in two
+    /// counties or parks as two rows with the same id.
+    fn is_another_row(&self, c: &Contact) -> bool {
+        lock(&self.qsos).get(&c.id).is_some_and(|q| {
+            !matches!(q.outcome, Outcome::Ignored { .. })
+                && q.call == c.call
+                && (q.time - c.time).num_seconds().abs() <= ROWS_APART
+        })
+    }
+
     /// Notes a QSO that was logged, by its id if it has one. The first with an id counts, but for one
-    /// that was ignored and comes again from the computer that logged it.
-    fn track(&self, c: &Contact, outcome: Outcome) {
+    /// that was ignored and comes again from the computer that logged it. False if the id is taken.
+    fn track(&self, c: &Contact, outcome: Outcome) -> bool {
         if c.id.is_empty() {
-            return;
+            return true;
         }
         let mut qsos = lock(&self.qsos);
-        if qsos.get(&c.id).is_none_or(|q| matches!(q.outcome, Outcome::Ignored { .. })) {
+        let free = qsos.get(&c.id).is_none_or(|q| matches!(q.outcome, Outcome::Ignored { .. }));
+        if free {
             qsos.insert(c.id.clone(), Logged { call: c.call.clone(), time: c.time, outcome });
         }
+        free
     }
 
     /// Notes what became of the recording of `c`.
@@ -1561,7 +1579,37 @@ mod tests {
         settle(&e);
         e.on_packet_from(with_id(edit((now, "N0CALL"), (now, "N0CAL")), "a1").as_bytes(), other, now);
         corrected(&e);
-        assert_eq!(e.logged("a1").unwrap().call, "W1AW", "{:?}", texts(&e));
+        let q = e.logged("a1").unwrap();
+        let Outcome::Saved { file, .. } = q.outcome else { panic!("{:?}", texts(&e)) };
+        assert!(q.call == "W1AW" && file.to_string_lossy().contains("W1AW"), "{:?}", texts(&e));
+        assert_eq!(e.qso_clips().len(), 2, "the other one is recorded all the same");
+    }
+
+    #[test]
+    fn a_contact_logged_as_two_rows_is_recorded_once() {
+        let tmp = Tmp::new("rows");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let row = |call: &str, park: &str| {
+            let p = with_id(packet(now, call), "a1").replace("<exchange1>32<", &format!("<exchange1>{park}<"));
+            e.on_packet(p.as_bytes(), now);
+        };
+        e.on_packet(lookup("W1AW").as_bytes(), now - TimeDelta::seconds(2));
+        row("W1AW", "US-1");
+        row("W1AW", "US-2");
+        settle(&e);
+        row("W1AW", "US-3");
+        settle(&e);
+        assert_eq!(e.qso_clips().len(), 1, "{:?}", texts(&e));
+        let Some(Outcome::Saved { file, .. }) = e.logged("a1").map(|q| q.outcome) else { panic!("{:?}", texts(&e)) };
+        assert_eq!(file, e.qso_clips()[0].1);
+        // Each row is corrected.
+        for _ in 0..2 {
+            e.on_packet(with_id(edit((now, "W1AX"), (now, "W1AX")), "a1").as_bytes(), now);
+            corrected(&e);
+        }
+        assert_eq!(e.qso_clips().len(), 1);
+        assert!(e.qso_clips()[0].1.file_name().unwrap().to_string_lossy().starts_with("W1AX_"), "{:?}", texts(&e));
     }
 
     fn corrected(e: &Engine) {
