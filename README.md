@@ -81,7 +81,8 @@ you hear something interesting, even when N1MM is not running.
 
 <a name="long-pileups"></a>
 **Long pileups.** If the logger broadcasts a call lookup (`<lookupinfo>`) before the QSO, the recording
-starts 3 seconds before it, so all your calls are in it, not only the last `--pre` seconds. TR4W sends
+starts `--pre` seconds before that, so all your calls are in it. Without a lookup it starts `--pre` seconds before
+the QSO is logged. TR4W sends
 one when you click a spot in the band map, or type a call and press Space; its UDP destination needs
 the lookup stream. Do that before you start calling. The latest lookup of the call counts, if it was in
 the last 5 minutes (see `--lookback`), and a recording is never shorter than without one. If you gave
@@ -111,7 +112,9 @@ logged: from the exchange over the calls just before it. That part, and the seco
 your call was sent before, go into a second file with the same name in `SHORT_<year>/`. The full
 recording is always kept as it is.
 
-There is no short version if the exchange cannot be read, if there are less than 15 seconds to leave out,
+Not everybody sends a call each time: if the one it looks for is missing, the other station's call, or yours, will do.
+
+There is no short version if the exchange or a call just before it cannot be read, if there are less than 15 seconds to leave out,
 or for other modes. Weak signals may be misread: then an early call may be missing in it. It is never
 uploaded. Turn it off in Config or with `--no-short-cw`.
 

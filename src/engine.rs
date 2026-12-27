@@ -72,8 +72,8 @@ const MAX_EVENTS: usize = 500;
 const MAX_CORRECTIONS: usize = 20_000;
 /// Calls that were looked up and not worked yet.
 const MAX_LOOKUPS: usize = 1000;
-/// A recording that starts at the lookup of the call starts this many seconds before it.
-const LOOKUP_LEAD: i64 = 3;
+/// Lookups of a call within this many seconds are one: loggers send some twice.
+const ONE_LOOKUP: i64 = 3;
 /// Instead of the contest in the names of recordings of earlier attempts to work a station.
 const ATTEMPTS: &str = "ATTEMPTS";
 /// Folder (with the year) of the copies without the dead air. They have the names of the full ones.
@@ -563,7 +563,7 @@ impl Engine {
             };
             let mut start = c.time - TimeDelta::seconds(cfg.pre as i64);
             let mut text = format!("QSO {what}");
-            let lookups = self.take_lookups(&c, from, cfg.lookback);
+            let lookups = self.take_lookups(&c, from, &cfg);
             if let Some((_, last)) = lookups
                 && last < start
             {
@@ -572,7 +572,7 @@ impl Engine {
             }
             self.log(Level::Info, text, None);
             if let Some((first, _)) = lookups
-                && (start - first).num_seconds() > LOOKUP_LEAD
+                && (start - first).num_seconds() > ONE_LOOKUP
             {
                 // Not the QSO's: it has no id, so that nobody gets it for the QSO's recording.
                 let attempts = Contact { contest: ATTEMPTS.into(), time: first, id: String::new(), ..c.clone() };
@@ -590,14 +590,14 @@ impl Engine {
     }
 
     /// Where recordings start because of the first and the last lookup of the call of `c` on the same
-    /// computer, at most `lookback` seconds before. The QSO's starts at the last: the logger looks a
+    /// computer: `pre` seconds before them. They count if they came at most `lookback` seconds before `c`. The QSO's starts at the last: the logger looks a
     /// call up again when the operator gave up and tries once more, and does not tell about giving up.
     /// Forgets the lookups, so that they do not count for the next QSO with that station.
-    fn take_lookups(&self, c: &Contact, from: IpAddr, lookback: u32) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let earliest = c.time - TimeDelta::seconds(lookback as i64);
+    fn take_lookups(&self, c: &Contact, from: IpAddr, cfg: &Config) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let earliest = c.time - TimeDelta::seconds(cfg.lookback as i64);
         let mut lookups = lock(&self.lookups);
         let its = |l: &Lookup| l.from == from && l.call.eq_ignore_ascii_case(&c.call);
-        let start = |l: &Lookup| (l.at - TimeDelta::seconds(LOOKUP_LEAD)).max(earliest);
+        let start = |l: &Lookup| l.at - TimeDelta::seconds(cfg.pre as i64);
         let mut starts = lookups.iter().filter(|l| its(l) && l.at >= earliest).map(start);
         let first = starts.next();
         let both = first.map(|first| (first, starts.next_back().unwrap_or(first)));
@@ -1551,9 +1551,9 @@ mod tests {
         look("W1AW", 90); // too long ago
         look("W1AW", 30);
         look("W1AW", 10);
-        look("G4XYZ", 39); // the lead would be longer than allowed
+        look("G4XYZ", 39); // what comes before it counts on top
         look("K1EL", 41);
-        look("DL1ABC", 0); // as it is logged: only the lead
+        look("DL1ABC", 0); // as it is logged
         e.on_packet_from(lookup("N0CALL").as_bytes(), other, time - TimeDelta::seconds(20));
         for call in ["W1AW", "G4XYZ", "K1EL", "DL1ABC", "N0CALL"] {
             e.on_packet(packet(time, call).as_bytes(), now);
@@ -1567,12 +1567,12 @@ mod tests {
             .map(|c| (if c.contest == ATTEMPTS { c.contest } else { c.call }, c.band, c.secs.unwrap().round()))
             .collect();
         secs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let want = [("DL1ABC", "14", 3.), ("G4XYZ", "14", 40.), ("K1EL", "14", 1.), ("N0CALL", "14", 1.)];
+        let want = [("DL1ABC", "14", 1.), ("G4XYZ", "14", 40.), ("K1EL", "14", 1.), ("N0CALL", "14", 1.)];
         let want = [("ATTEMPTS", "14", 20.)].into_iter().chain(want);
-        let want = want.chain([("W1AW", "14", 13.), ("W1AW", "7", 1.)]);
+        let want = want.chain([("W1AW", "14", 11.), ("W1AW", "7", 1.)]);
         let want: Vec<_> = want.map(|(c, b, s)| (c.to_owned(), b.to_owned(), s)).collect();
         assert_eq!(secs, want, "{:?}", texts(&e));
-        assert!(texts(&e).iter().any(|t| t == "QSO W1AW 14 CW: recorded from its lookup, 13s before"));
+        assert!(texts(&e).iter().any(|t| t == "QSO W1AW 14 CW: recorded from its lookup, 11s before"));
     }
 
     #[test]
@@ -1592,7 +1592,7 @@ mod tests {
         for _ in 0..2 {
             e.on_packet(lookup("K1EL").as_bytes(), time - TimeDelta::seconds(8));
         }
-        // Again just before it is logged: the QSO has its usual length.
+        // Again just before it is logged.
         for secs in [10, 2] {
             e.on_packet(lookup("DL1ABC").as_bytes(), time - TimeDelta::seconds(secs));
         }
@@ -1605,14 +1605,14 @@ mod tests {
         let secs: Vec<_> = clips.iter().map(|c| (&*c.call, &*c.contest, c.secs.unwrap().round())).collect();
         let want = [
             ("DL1ABC", ATTEMPTS, 8.),
-            ("DL1ABC", "OKOMDX_DX", 5.),
-            ("K1EL", "OKOMDX_DX", 11.),
+            ("DL1ABC", "OKOMDX_DX", 7.),
+            ("K1EL", "OKOMDX_DX", 13.),
             ("W1AW/4", ATTEMPTS, 30.),
-            ("W1AW/4", "OKOMDX_DX", 16.),
+            ("W1AW/4", "OKOMDX_DX", 18.),
         ];
         assert_eq!(secs, want, "{:?}", texts(&e));
         let (attempts, qso) = (&clips[3].path, &clips[4].path);
-        let first = time - TimeDelta::seconds(46);
+        let first = time - TimeDelta::seconds(48);
         assert!(attempts.parent().unwrap().ends_with(format!("ATTEMPTS_{}", first.year())));
         assert_eq!((encode::id_of(attempts), encode::id_of(qso).as_deref()), (None, Some("a1")));
         assert!(e.qso_clips().len() == 3 && e.qso_clips().iter().all(|(_, p)| p != attempts));

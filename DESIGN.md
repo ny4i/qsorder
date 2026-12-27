@@ -29,7 +29,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
-- A clip starts `pre` seconds before the QSO, or 3 s before the last lookup of its call from the same
+- A clip starts `pre` seconds before the QSO, or before the last lookup of its call from the same
   computer, if that is earlier and at most `lookback` seconds before the QSO. The lookup counts at the
   time it arrives, since its packet need not have one. It is used once, so that a second QSO with the
   station does not start at the first one's lookup.
@@ -43,7 +43,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   costs the short version. The decoder is ggmorse's, rewritten in Rust rather than linked: the C++ can
   read past its buffers, which would take the recorder down. It read the same 232 words in seven real
   recordings. The sent exchange in the packet is not relied on: TR4W has sent the received one there.
-- The capture callback copies samples into one fixed ring of `max(pre, lookback) + post + 10 s`, indexed by an
+- The capture callback copies samples into one fixed ring of `pre + lookback + post + 10 s`, indexed by an
   **absolute frame counter**. With each block it also stores a `(UTC wall clock, frame)` anchor.
 - QSO with timestamp `ts` (N1MM's clock, the same PC clock as ours) maps to
   `frame(ts) = anchor.frame + (ts − anchor.time)·rate`.

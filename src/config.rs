@@ -27,7 +27,7 @@ pub struct Config {
     /// Seconds of audio kept after the QSO timestamp (the delay before writing).
     pub post: u32,
     /// If the logger looked the call up at most this many seconds before the QSO, the recording starts
-    /// there. 0 turns it off.
+    /// `pre` seconds before that. 0 turns it off.
     pub lookback: u32,
     /// Also save CW QSOs without the dead air.
     pub short_cw: bool,
@@ -128,7 +128,7 @@ impl Default for Config {
 impl Config {
     /// Ring length: the longest clip plus slack for late timers.
     pub fn buffer_secs(&self) -> u32 {
-        self.pre.max(self.lookback) + self.post + 10
+        self.pre + self.lookback + self.post + 10
     }
 
     /// Where the logger's packets arrive.
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn the_buffer_holds_the_longest_recording() {
-        assert_eq!(Config { pre: 25, post: 20, lookback: 300, ..Config::default() }.buffer_secs(), 330);
+        assert_eq!(Config { pre: 25, post: 20, lookback: 300, ..Config::default() }.buffer_secs(), 355);
         assert_eq!(Config { pre: 25, post: 20, lookback: 0, ..Config::default() }.buffer_secs(), 55);
         assert!(Config { lookback: MAX_ROLL + 1, ..Config::default() }.validate().is_err());
     }

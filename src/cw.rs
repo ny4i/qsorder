@@ -399,6 +399,9 @@ pub struct Qso<'a> {
 const EXCHANGE: f32 = 15.0;
 /// Calls that are at most this many seconds apart belong together.
 const PAUSE: f32 = 12.0;
+/// The last call comes at most this long before the exchange that was read. If that is only mine, the
+/// other station's lies between them.
+const REPLY: f32 = 20.0;
 /// Seconds that are kept before a call,
 const LEAD: f32 = 4.0;
 /// and after one that led to nothing yet.
@@ -437,8 +440,8 @@ fn is_part(part: &str, heard: &str) -> bool {
 }
 
 /// The parts of a recording of `secs` seconds without the dead air, in seconds: each time that the call
-/// was sent, and from the last calls on all of it. `None` if the exchange is not found near the end,
-/// for then what was read cannot be trusted.
+/// was sent, and from the last calls on all of it. `None` if there is no telling where the QSO begins: if
+/// the exchange is not found near the end, or no call just before it.
 pub fn parts(words: &[Word], qso: &Qso, secs: f32) -> Option<Vec<(f32, f32)>> {
     let is_exchange = |w: &&Word| {
         let known = qso.exchange.iter().chain(&["599"]).any(|part| is_part(part, &w.text));
@@ -446,10 +449,16 @@ pub fn parts(words: &[Word], qso: &Qso, secs: f32) -> Option<Vec<(f32, f32)>> {
     };
     let exchange = words.iter().find(is_exchange)?.start;
 
-    // In search and pounce my own call, which the station repeats. Running, I send it all the time.
-    let wanted = if qso.run == Some(true) { qso.call } else { qso.mycall }.to_ascii_uppercase();
-    let is_call = |w: &&Word| distance(&w.text, &wanted) <= (wanted.len() / 4).max(1);
-    let calls: Vec<&Word> = words.iter().filter(|w| w.start < exchange).filter(is_call).collect();
+    // In search and pounce my own call, which the station repeats. Running, I send it all the time, so
+    // rather the other one. But nobody has to send a call each time: then the second one will do.
+    let calls_of = |call: &str| -> Vec<&Word> {
+        let call = call.to_ascii_uppercase();
+        let is_it = |w: &&Word| distance(&w.text, &call) <= (call.len() / 4).max(1);
+        words.iter().filter(|w| w.start < exchange).filter(is_it).collect()
+    };
+    let wanted = if qso.run == Some(true) { [qso.call, qso.mycall] } else { [qso.mycall, qso.call] };
+    let near = |calls: &Vec<&Word>| calls.last().is_some_and(|w| exchange - w.start <= REPLY);
+    let calls = wanted.into_iter().map(calls_of).find(near)?;
 
     let mut start = exchange;
     for call in calls.iter().rev() {
@@ -572,8 +581,8 @@ mod tests {
             word(142.0, "FL"),
         ];
         assert_eq!(parts(&words, &qso(139.0), 149.0), Some(vec![(0.0, 15.0), (117.0, 149.0)]));
-        // Only ours was read: the usual time before it is kept.
-        assert_eq!(parts(&words[10..], &qso(139.0), 149.0), Some(vec![(129.0, 149.0)]));
+        assert_eq!(parts(&words[8..], &qso(139.0), 149.0), None, "no call");
+        assert_eq!(parts(&[&words[..2], &words[8..]].concat(), &qso(139.0), 149.0), None, "no call just before it");
         assert_eq!(parts(&words[..8], &qso(139.0), 149.0), None, "no exchange");
         assert_eq!(parts(&words, &qso(139.0 + 60.0), 209.0), None, "not at the time it was logged");
         let late = |w: &Word| Word { start: w.start - 110.0, end: w.end - 110.0, ..w.clone() };
@@ -583,6 +592,15 @@ mod tests {
         let words = [word(50.0, "NY4I"), word(60.0, "NY4I"), word(62.0, "W1AW/0IA"), word(66.0, "5NN")];
         let running = Qso { run: Some(true), ..qso(70.0) };
         assert_eq!(parts(&words, &running, 80.0), Some(vec![(58.0, 80.0)]));
+        // They did not send it, or it was not read: from my last CQs.
+        let words = [word(20.0, "NY4I"), word(50.0, "NY4I"), word(60.0, "NY4I"), word(66.0, "5NN")];
+        assert_eq!(parts(&words, &running, 80.0), Some(vec![(16.0, 27.0), (46.0, 80.0)]));
+        // N9ANA, 2026-12-26: their exchange was not read.
+        let words = [word(28.0, "EINY4I"), word(39.0, "NY4I"), word(42.0, "?Y4I"), word(57.0, "5NN"), word(60.0, "FL")];
+        assert_eq!(parts(&words, &qso(55.0), 65.0), Some(vec![(35.0, 65.0)]));
+        // The other way around in search and pounce.
+        let words = [word(58.0, "W1AW/0IA"), word(66.0, "5NN")];
+        assert_eq!(parts(&words, &qso(70.0), 80.0), Some(vec![(54.0, 80.0)]));
     }
 
     #[test]
