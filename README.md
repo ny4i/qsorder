@@ -112,9 +112,10 @@ logged: from the exchange over the calls just before it. That part, and the seco
 your call was sent before, go into a second file with the same name in `SHORT_<year>/`. The full
 recording is always kept as it is.
 
-Not everybody sends a call each time: if the one it looks for is missing, the other station's call, or yours, will do.
+If you answer a CQ, it looks for your own call. If you run, it looks for the other station's, or if that was not sent,
+for your last CQ.
 
-There is no short version if the exchange or a call just before it cannot be read, if there are less than 15 seconds to leave out,
+There is no short version if the exchange or such a call just before it cannot be read, if there are less than 15 seconds to leave out,
 or for other modes. Weak signals may be misread: then an early call may be missing in it. It is never
 uploaded. Turn it off in Config or with `--no-short-cw`.
 

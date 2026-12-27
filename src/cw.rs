@@ -449,16 +449,16 @@ pub fn parts(words: &[Word], qso: &Qso, secs: f32) -> Option<Vec<(f32, f32)>> {
     };
     let exchange = words.iter().find(is_exchange)?.start;
 
-    // In search and pounce my own call, which the station repeats. Running, I send it all the time, so
-    // rather the other one. But nobody has to send a call each time: then the second one will do.
+    // In search and pounce only my own call tells when I began. Running, I send it all the time, so rather
+    // the other one; but not everybody sends it, and then the QSO began after my last CQ.
     let calls_of = |call: &str| -> Vec<&Word> {
         let call = call.to_ascii_uppercase();
         let is_it = |w: &&Word| distance(&w.text, &call) <= (call.len() / 4).max(1);
         words.iter().filter(|w| w.start < exchange).filter(is_it).collect()
     };
-    let wanted = if qso.run == Some(true) { [qso.call, qso.mycall] } else { [qso.mycall, qso.call] };
+    let wanted: &[&str] = if qso.run == Some(true) { &[qso.call, qso.mycall] } else { &[qso.mycall] };
     let near = |calls: &Vec<&Word>| calls.last().is_some_and(|w| exchange - w.start <= REPLY);
-    let calls = wanted.into_iter().map(calls_of).find(near)?;
+    let calls = wanted.iter().map(|call| calls_of(call)).find(near)?;
 
     let mut start = exchange;
     for call in calls.iter().rev() {
@@ -598,9 +598,9 @@ mod tests {
         // N9ANA, 2026-12-26: their exchange was not read.
         let words = [word(28.0, "EINY4I"), word(39.0, "NY4I"), word(42.0, "?Y4I"), word(57.0, "5NN"), word(60.0, "FL")];
         assert_eq!(parts(&words, &qso(55.0), 65.0), Some(vec![(35.0, 65.0)]));
-        // The other way around in search and pounce.
+        // In search and pounce theirs does not tell whether I called before.
         let words = [word(58.0, "W1AW/0IA"), word(66.0, "5NN")];
-        assert_eq!(parts(&words, &qso(70.0), 80.0), Some(vec![(54.0, 80.0)]));
+        assert_eq!(parts(&words, &qso(70.0), 80.0), None);
     }
 
     #[test]
