@@ -863,7 +863,7 @@ const GROUPS = {
   ],
   'Logger': [
     num('port', 'UDP port', '', 'Where N1MM broadcasts contacts.', 65535),
-    { name: 'multicast_group', label: 'Multicast group', type: 'text', optional: true, hint: 'Empty, or the group the logger sends to, such as 239.255.12.60. Other programs can then use the port too.' },
+    { name: 'multicast_group', label: 'Multicast group', type: 'text', optional: true, hint: 'Empty, or the group the logger sends to, such as 239.255.12.60. Every program in it gets each packet.' },
     { ...num('station', 'Limit to station', '', 'Station number; empty for all.'), optional: true },
     { ...num('radio', 'Limit to radio', '', 'Radio number; empty for all.'), optional: true },
   ],

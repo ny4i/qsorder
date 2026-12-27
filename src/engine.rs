@@ -1110,17 +1110,19 @@ impl Engine {
         loop {
             let at = self.cfg().udp();
             match at.open() {
-                Ok(sock) => {
+                Ok(open) => {
                     lock(&self.heard).port(at.port, true);
                     if failed.take().is_some() {
                         self.log(Level::Info, format!("listening on {at}"), None);
                     }
-                    self.listen(&sock, Some(at));
+                    self.listen(&open.sock, Some(at));
                 }
                 Err(e) => {
                     lock(&self.heard).port(at.port, false);
                     if failed != Some(at) {
-                        let text = format!("{at}: {e} (is another qsorder or N1MM plugin running?)");
+                        let text = format!(
+                            "{at}: {e} (is another qsorder running, or a program that does not share the port?)"
+                        );
                         self.alert(Alert::Port, Level::Error, text);
                         failed = Some(at);
                     }
@@ -1304,9 +1306,9 @@ mod tests {
         include_str!("../tests/udp-test-packet.xml").replace("2016-04-15 02:47:45", &ts).replace("UT0UM", call)
     }
 
-    /// Waits until every clip is written.
+    /// Waits until every clip is written. Reading CW takes seconds in a debug build.
     fn settle(e: &Engine) {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(30);
         while e.pending() > 0 {
             assert!(Instant::now() < until, "still waiting: {:?}", texts(e));
             thread::sleep(Duration::from_millis(10));

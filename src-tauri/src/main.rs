@@ -227,12 +227,12 @@ fn choose_folder(store: &Store) -> Result<()> {
 /// The UDP port is taken, most likely by another qsorder: run on the next free port (for this
 /// run only, the saved settings keep the usual port) or exit.
 fn check_port(store: &mut Store, restarted: bool) -> Result<()> {
-    let at = store.effective()?.udp();
-    let port = at.port;
-    if app::udp_port_free_after(at, restarted) {
+    let c = store.effective()?;
+    let port = c.port;
+    if app::udp_port_free_after(c.udp(), restarted) {
         return Ok(());
     }
-    let Some(next) = app::next_free_udp(at) else {
+    let Some(next) = app::next_free_udp(port) else {
         return Ok(()); // the GUI shows the port error
     };
     let text = format!(

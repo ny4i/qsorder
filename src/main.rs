@@ -5,7 +5,6 @@ use qsorder::{
     config::{self, Store},
     console,
     engine::Level,
-    udp::Address,
     web::RESTARTED,
 };
 use serde_json::{Map, Value};
@@ -166,7 +165,7 @@ fn run(a: Args) -> Result<()> {
         }
     }
     if !app::udp_port_free_after(c.udp(), restarted)
-        && let Some(port) = ask_new_port(c.udp())
+        && let Some(port) = ask_new_port(c.port)
     {
         store.overrides.insert("port".into(), port.into());
     }
@@ -204,13 +203,12 @@ fn run(a: Args) -> Result<()> {
 /// The UDP port is taken, most likely by another qsorder. Asks on the console whether to run
 /// on the next free port instead (for this run only) or to exit. Without a console to ask on,
 /// carries on: the GUI then shows the port error.
-fn ask_new_port(at: Address) -> Option<u16> {
+fn ask_new_port(port: u16) -> Option<u16> {
     use std::io::{BufRead, IsTerminal, Write};
-    let port = at.port;
     if !std::io::stdin().is_terminal() {
         return None;
     }
-    let Some(next) = app::next_free_udp(at) else {
+    let Some(next) = app::next_free_udp(port) else {
         eprintln!("UDP port {port} is already in use, and so are the next 20.");
         return None;
     };

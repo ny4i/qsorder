@@ -15,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -208,7 +208,10 @@ pub fn start(
         dir?;
         opened?;
         if !c.udp().free() {
-            bail!("{} is in use (another qsorder or N1MM plugin?), pick another with -P", c.udp());
+            bail!(
+                "{} is in use (by another qsorder, or a program that does not share it?), pick another with -P",
+                c.udp()
+            );
         }
     }
     let e = Arc::clone(&engine);
@@ -246,9 +249,9 @@ fn input_notice(engine: &Engine, n: audio::Notice) {
     engine.alert(about, level, text);
 }
 
-/// The first free UDP port after the one of `at`, trying the next 20.
-pub fn next_free_udp(at: Address) -> Option<u16> {
-    (at.port.checked_add(1)?..=at.port.saturating_add(20)).find(|&port| Address { port, ..at }.free())
+/// The first UDP port after `port` that no program has, shared or not, trying the next 20.
+pub fn next_free_udp(port: u16) -> Option<u16> {
+    (port.checked_add(1)?..=port.saturating_add(20)).find(|&p| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok())
 }
 
 /// Whether the UDP port can be used. After a restart, gives the previous process a few seconds to let go.
@@ -322,14 +325,12 @@ pub fn open(target: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
 
     #[test]
     fn next_free_udp_skips_a_bound_port() {
         let held = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         let port = held.local_addr().unwrap().port();
-        let at = |port| Address { port, group: None };
-        assert!(!at(port).free());
-        assert_ne!(next_free_udp(at(port - 1)), Some(port));
+        assert!(!Address { port, group: None }.free());
+        assert_ne!(next_free_udp(port - 1), Some(port));
     }
 }

@@ -61,7 +61,7 @@ override them for that run.
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
-| `--multicast-group` | none | [multicast group](#several-programs-on-one-port) the logger sends to, such as `239.255.12.60` |
+| `--multicast-group` | none | [multicast group](#sharing-the-port-with-other-programs) the logger sends to, such as `239.255.12.60` |
 | `-p, --path` | see below | output directory: on first run, N1MM's `QsoRecording` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
@@ -225,6 +225,8 @@ To work on the GUI without a radio: `cargo run --example gui_demo`.
 
 If the UDP port is already taken at startup (usually by another qsorder), qsorder asks whether to
 run on the next free port for this run, or to exit. N1MM must then also send contacts to that port.
+Other programs can use the same port as qsorder, see
+[Sharing the port with other programs](#sharing-the-port-with-other-programs).
 
 ## Upload to qsorder.hamradiomap.com
 
@@ -348,18 +350,27 @@ output folder when N1MM+ is installed. Early 4.x betas used `Contest Recordings`
 still set to that, change it in Config. See also the
 [N1MM third-party software notes](https://n1mmwp.hamdocs.com/appendices/third-party-software/#qsorder-by-vasily-k3it).
 
-### Several programs on one port
+### Sharing the port with other programs
 
-Only one program can listen on a UDP port of a computer, and qsorder claims its port, so that no other
-one takes QSOs away unnoticed. If other programs need the logger's packets too, let the logger send to a
-multicast group instead of an IP address, for example `239.255.12.60`, port 12060, and enter the group in
-Config (or `--multicast-group`). Every program that joins the group gets its own copy. All programs on
-that port must do so: one that listens without the group still keeps the others out. qsorder also hears
-packets sent to this computer or to the whole network on that port, and records a QSO that comes both
-ways once.
+qsorder opens the UDP port with `SO_REUSEADDR`, so another program can listen on the same port if it
+does so too.
+
+**N1MM's destination matters.** Both programs get every contact only if N1MM sends to a broadcast
+address, for example `192.168.1.255:12060` when the computer's address is 192.168.1.x. With
+`127.0.0.1`, only one of them gets each packet, and qsorder shows no error if it is the one missing
+out. Its QSOs are not recorded, and the only sign is the light beside the UDP port: it never turns
+green, or stops being green half an hour after the last QSO that qsorder got.
+
+**Or use a multicast group.** If the logger can send to one, enter it as the destination, for example
+`239.255.12.60`, port 12060, and in qsorder's Config (or `--multicast-group`). Every program that joins the
+group gets its own copy. qsorder still hears packets sent to this computer or to the whole network on that
+port, and records a QSO that comes both ways once.
 
 With the logger on another computer, make sure that it sends the group's packets out on your local network: with a
 VPN or virtual machines installed, the system may pick another one. On the same computer it does not matter.
+
+If the other program does not share the port, give each one its own, with a space between them:
+`127.0.0.1:12060 127.0.0.1:12061`.
 
 ### Finding the recording of a QSO
 
